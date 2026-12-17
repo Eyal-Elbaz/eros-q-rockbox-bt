@@ -1,8 +1,20 @@
 # EROS Q Rockbox — Bluetooth Support
 
-Custom [Rockbox](https://www.rockbox.org/) build and patchset adding **Bluetooth A2DP audio & control support** for the **AIGO EROS Q** (HiBy-hosted Linux target `aigoerosq`).
+<p align="center">
+  <img src="https://img.shields.io/badge/Target-AIGO%20EROS%20Q%20(aigoerosq)-1f6feb?style=for-the-badge" alt="Target: AIGO EROS Q" />
+  <img src="https://img.shields.io/badge/Bluetooth-A2DP%20%2F%20BlueZ%204-0082FC?style=for-the-badge&logo=bluetooth&logoColor=white" alt="Bluetooth A2DP" />
+  <img src="https://img.shields.io/badge/Platform-HiBy%20Linux%20(MIPS)-orange?style=for-the-badge" alt="Platform: HiBy Linux" />
+  <img src="https://img.shields.io/badge/Rockbox%20Base-8532749-success?style=for-the-badge" alt="Rockbox Base" />
+  <img src="https://img.shields.io/badge/Tests-ThreadSanitizer%20Passing-brightgreen?style=for-the-badge" alt="TSan Passing" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0-blue?style=for-the-badge" alt="License: GPL-2.0" /></a>
+  <a href="https://github.com/Eyal-Elbaz/eros-q-rockbox-bt/releases"><img src="https://img.shields.io/github/v/release/Eyal-Elbaz/eros-q-rockbox-bt?style=for-the-badge&label=Release" alt="GitHub Release" /></a>
+</p>
 
-> **Disclaimer:** This is an unofficial community modification. Flashing or modifying firmware on your device carries inherent risk. Back up your SD card and stock firmware before installing.
+> [!IMPORTANT]
+> Custom [Rockbox](https://www.rockbox.org/) build and patchset adding **Bluetooth A2DP audio & control support** for the **AIGO EROS Q** (HiBy-hosted Linux target `aigoerosq`).
+
+> [!WARNING]
+> This is an unofficial community modification. Flashing or modifying firmware on your device carries inherent risk. Always back up your SD card and stock firmware before installing.
 
 ---
 
@@ -44,7 +56,8 @@ Underneath Rockbox, the stock HiBy Linux environment on the EROS Q brings up the
 | `test_harness/test_bt_tsan.c` | Host-side ThreadSanitizer test suite for Bluetooth & ALSA state transitions |
 | `LICENSE` | GNU General Public License v2.0 |
 
-> **Note:** Prebuilt binaries (`rockbox.erosq`, `.zip`, `.upt`) and upstream Rockbox sources are excluded from git. Publish compiled binaries under **GitHub Releases**.
+> [!NOTE]
+> Prebuilt binaries (`rockbox.erosq`, `.zip`, `.upt`) and upstream Rockbox sources are excluded from git. Download compiled binaries from [**GitHub Releases**](https://github.com/Eyal-Elbaz/eros-q-rockbox-bt/releases).
 
 ---
 
@@ -55,11 +68,11 @@ Underneath Rockbox, the stock HiBy Linux environment on the EROS Q brings up the
 3. Copy `.rockbox/rockbox.erosq` (or extract the `.rockbox` folder) onto the root of your player's SD card, replacing the existing `rockbox.erosq`.
 4. Safely eject the SD card and boot into Rockbox. Open **Bluetooth** from the main menu.
 
-Or use the included deployment script on Linux:
-
-```bash
-./deploy_and_fix.sh path/to/rockbox.erosq
-```
+> [!TIP]
+> On Linux, you can use the included deployment script (`fsck.vfat` + copy + SHA-256 verification + `sync`):
+> ```bash
+> ./deploy_and_fix.sh path/to/rockbox.erosq
+> ```
 
 ---
 
