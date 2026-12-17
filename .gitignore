@@ -1,0 +1,41 @@
+# Upstream Rockbox source checkout (cloned separately; changes are tracked via rockbox_bluetooth_support.patch)
+rockbox-src/
+
+# Build outputs & compiled binaries
+rb-build/
+hosted-build/
+hosted-rockbox/
+rockbox.erosq
+*.o
+*.a
+*.elf
+*.map
+*.dep
+
+# Stock firmware dumps, extracted filesystems, and release archives
+extracted/
+backup_rockbox/
+*.upt
+*.ubi
+*.zip
+
+# Test harness build artifacts & logs
+test_harness/test_bt_tsan
+test_harness/*.log
+
+# Local / private / AI assistant configuration
+.commandcode/
+.agents/
+.env
+.env.*
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/

@@ -1,0 +1,3430 @@
+diff --git a/apps/SOURCES b/apps/SOURCES
+index f81261f..d93de33 100644
+--- a/apps/SOURCES
++++ b/apps/SOURCES
+@@ -32,6 +32,9 @@ buffering.c
+ voice_thread.c
+ rbcodec_helpers.c
+ menus/main_menu.c
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++menus/hiby_bluetooth_menu.c
++#endif
+ menus/playback_menu.c
+ menus/playlist_menu.c
+ #ifdef HAVE_RECORDING
+@@ -53,6 +56,9 @@ root_menu.c
+ screens.c
+ settings.c
+ settings_list.c
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++hiby_bluetooth.c
++#endif
+ shortcuts.c
+ status.c
+ cuesheet.c
+diff --git a/apps/hiby_bluetooth.c b/apps/hiby_bluetooth.c
+new file mode 100644
+index 0000000..92f4c2a
+--- /dev/null
++++ b/apps/hiby_bluetooth.c
+@@ -0,0 +1,1725 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___| <   |  \/    \/            \/
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\__/\__/\__/\__/
++ *                     \/            \/     \/    \/    \/   \/
++ *
++ * Bluetooth control for HiBy-hosted AIGO EROS Q (Rockbox).
++ *
++ * The stock HiBy Linux underneath Rockbox brings up a CSR8811 Bluetooth
++ * controller (via /usr/bin/bt_init -> hciattach/bccmd) and runs BlueZ 4
++ * with its ALSA A2DP plugin. A vendor daemon ("sys_server") exposes a
++ * simple text protocol on /var/run/sys_server (BT:ON, BT:OFF, BT:LIST,
++ * BT:SCAN, BT:PAIR:<mac>, BT:UNPAIR:<mac>, BT:CONNECT:<mac>,
++ * BT:DISCONNECT:<mac>, ...). We drive that daemon directly; no proprietary IPC.
++ *
++ * Audio routing uses the BlueZ 4 ALSA PCM named "bluetooth" wrapped in
++ * plug as "rb_bt".
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ ****************************************************************************/
++#include "config.h"
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <ctype.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <sys/stat.h>
++#include <sys/mount.h>
++#include <utime.h>
++#include <stdarg.h>
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <poll.h>
++#include <time.h>
++#include <stdatomic.h>
++#include <alsa/asoundlib.h>
++
++#include "system.h"
++#include "kernel.h"
++#include "action.h"
++#include "audio.h"
++#include "audiohw.h"
++#include "settings.h"
++#include "menu.h"
++#include "splash.h"
++#include "icon.h"
++#include "gui/list.h"
++#include "pcm-alsa.h"
++#include "button-devinput.h"
++#include "hiby_bluetooth.h"
++
++/* Vendor control socket (set up by /etc/init.d/S50sys_server) */
++#define BT_SYS_SOCKET   "/var/run/sys_server"
++/* Scrape files written by sys_server / bt-device */
++#define BT_LIST_FILE    "/data/bt_list.txt"
++#define BT_SCAN_FILE    "/data/bt_scan.txt"
++/* Route flag: presence means "send audio to the bluetooth PCM" */
++#define BT_ROUTE_FILE   "/mnt/sd_0/.rockbox/rb_bt_route"
++/* ALSA config we install so that the A2DP PCM resolves + converts */
++#define BT_ASOUND_CONF     "/etc/asound.conf"
++#define BT_ASOUND_CONF_SD  "/mnt/sd_0/.rockbox/asound.conf"
++/* Our wrapped (plug) PCM name, and the local codec PCM */
++#define BT_ALSA_DEVICE  "rb_bt"
++#define BT_LOCAL_DEVICE "plughw:0,0"
++/* Diagnostics, written where we can read them off the SD card */
++#define BT_LOG_FILE     "/mnt/sd_0/.rockbox/rb_bt_audio.log"
++
++#define BT_MAX_DEVICES  32
++#define BT_NAME_LEN     80
++#define BT_REPLY_MAX    128
++
++#define BT_PICK_CANCEL  (-1)
++
++struct bt_device
++{
++    char mac[18];
++    char name[BT_NAME_LEN];
++    bool paired;
++};
++
++struct bt_menu_data
++{
++    struct bt_device *devices;
++    int count;
++};
++
++static pthread_mutex_t bt_state_mtx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t bt_route_mtx = PTHREAD_MUTEX_INITIALIZER;
++static atomic_int bt_connect_gen = ATOMIC_VAR_INIT(0);
++static atomic_bool bt_user_disconnecting = ATOMIC_VAR_INIT(false);
++static char bt_selected_mac[18];
++static char bt_last_err[96];
++static int  bt_enabled_state = -1;
++
++static void bt_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
++static bool bt_connect_stale(int gen)
++{
++    return (atomic_load_explicit(&bt_connect_gen, memory_order_acquire) != gen ||
++            atomic_load_explicit(&bt_user_disconnecting, memory_order_acquire));
++}
++
++static bool bt_is_valid_mac(const char *mac)
++{
++    if (!mac || strlen(mac) != 17)
++        return false;
++    for (int i = 0; i < 17; i++)
++    {
++        if (i % 3 == 2)
++        {
++            if (mac[i] != ':')
++                return false;
++        }
++        else
++        {
++            if (!isxdigit((unsigned char)mac[i]))
++                return false;
++        }
++    }
++    return true;
++}
++
++static void bt_set_selected_mac(const char *mac)
++{
++    pthread_mutex_lock(&bt_state_mtx);
++    if (mac)
++        snprintf(bt_selected_mac, sizeof(bt_selected_mac), "%s", mac);
++    else
++        bt_selected_mac[0] = '\0';
++    pthread_mutex_unlock(&bt_state_mtx);
++}
++
++static void bt_get_selected_mac(char *out, size_t out_len)
++{
++    pthread_mutex_lock(&bt_state_mtx);
++    snprintf(out, out_len, "%s", bt_selected_mac);
++    pthread_mutex_unlock(&bt_state_mtx);
++}
++
++static bool bt_is_selected_mac(const char *mac)
++{
++    bool match = false;
++    if (!mac || !mac[0])
++        return false;
++    pthread_mutex_lock(&bt_state_mtx);
++    if (bt_selected_mac[0] && strcasecmp(bt_selected_mac, mac) == 0)
++        match = true;
++    pthread_mutex_unlock(&bt_state_mtx);
++    return match;
++}
++
++static int bt_begin_connect(void)
++{
++    atomic_store_explicit(&bt_user_disconnecting, false, memory_order_release);
++    return atomic_fetch_add_explicit(&bt_connect_gen, 1, memory_order_acq_rel) + 1;
++}
++
++static void bt_abort_cleanup(int gen, const char *mac)
++{
++    if (bt_connect_stale(gen))
++        return;
++    char cur_sel[18];
++    bt_get_selected_mac(cur_sel, sizeof(cur_sel));
++    if (mac && cur_sel[0] && strcasecmp(cur_sel, mac) == 0)
++    {
++        bt_set_selected_mac(NULL);
++    }
++}
++
++static void bt_end_connect(int gen, bool success, const char *mac)
++{
++    if (!success)
++    {
++        bt_abort_cleanup(gen, mac);
++    }
++}
++
++static void bt_set_last_err(const char *err)
++{
++    pthread_mutex_lock(&bt_state_mtx);
++    if (err)
++        snprintf(bt_last_err, sizeof(bt_last_err), "%s", err);
++    else
++        bt_last_err[0] = '\0';
++    pthread_mutex_unlock(&bt_state_mtx);
++}
++
++static void bt_get_last_err(char *out, size_t out_len)
++{
++    pthread_mutex_lock(&bt_state_mtx);
++    snprintf(out, out_len, "%s", bt_last_err);
++    pthread_mutex_unlock(&bt_state_mtx);
++}
++
++static void bt_connect_device(const struct bt_device *dev);
++
++/* ------------------------------------------------------------------ */
++/* sys_server text protocol                                            */
++/* ------------------------------------------------------------------ */
++
++static int bt_sys_command(const char *command, char *reply, size_t reply_size)
++{
++    struct sockaddr_un addr;
++    int timeout_sec = 4;
++    if (command)
++    {
++        if (strncmp(command, "BT:CONNECT", 10) == 0 ||
++            strncmp(command, "BT:PAIR", 7) == 0 ||
++            strncmp(command, "BT:UNPAIR", 9) == 0)
++        {
++            timeout_sec = 15;
++        }
++        else if (strncmp(command, "BT:SCAN", 7) == 0)
++        {
++            timeout_sec = 35;
++        }
++    }
++    struct timeval tv_send = { .tv_sec = 1, .tv_usec = 0 };
++    struct timeval tv_recv = { .tv_sec = timeout_sec, .tv_usec = 0 };
++    long max_recv_ms = timeout_sec * 1000L;
++    struct timespec ts_start, ts_now;
++    sigset_t sigio_mask, old_mask;
++    int fd;
++    int ret;
++    ssize_t n = 0;
++
++    if (!command || !command[0])
++        return -1;
++
++    if (reply && reply_size)
++        reply[0] = '\0';
++
++    /* Block SIGIO on the calling thread for the duration of socket I/O so ALSA's
++     * ~2.1ms period callback signal does not interrupt socket syscalls. */
++    sigemptyset(&sigio_mask);
++    sigaddset(&sigio_mask, SIGIO);
++    pthread_sigmask(SIG_BLOCK, &sigio_mask, &old_mask);
++
++    fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0)
++    {
++        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
++        return -1;
++    }
++
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_send, sizeof(tv_send));
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_recv, sizeof(tv_recv));
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", BT_SYS_SOCKET);
++
++    /* Connect with monotonic wall-clock deadline, handling EINTR, EISCONN, and EALREADY */
++    clock_gettime(CLOCK_MONOTONIC, &ts_start);
++    do {
++        ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
++        if (ret == 0 || (ret < 0 && errno == EISCONN))
++        {
++            ret = 0;
++            break;
++        }
++        if (ret < 0 && errno == EALREADY)
++        {
++            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
++            if (poll(&pfd, 1, 500) > 0)
++            {
++                int so_error = 0;
++                socklen_t len = sizeof(so_error);
++                getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len);
++                if (so_error == 0)
++                {
++                    ret = 0;
++                    break;
++                }
++            }
++        }
++        if (ret < 0 && errno == EINTR)
++        {
++            clock_gettime(CLOCK_MONOTONIC, &ts_now);
++            long elapsed = (ts_now.tv_sec - ts_start.tv_sec) * 1000 +
++                           (ts_now.tv_nsec - ts_start.tv_nsec) / 1000000;
++            if (elapsed >= 1000)
++                break;
++        }
++    } while (ret < 0 && errno == EINTR);
++
++    if (ret < 0)
++    {
++        close(fd);
++        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
++        return -1;
++    }
++
++    /* Send command with 1000ms wall-clock deadline */
++    size_t cmd_len = strlen(command);
++    size_t total_sent = 0;
++    clock_gettime(CLOCK_MONOTONIC, &ts_start);
++    while (total_sent < cmd_len)
++    {
++        n = send(fd, command + total_sent, cmd_len - total_sent, 0);
++        if (n < 0)
++        {
++            if (errno == EINTR)
++            {
++                clock_gettime(CLOCK_MONOTONIC, &ts_now);
++                long elapsed = (ts_now.tv_sec - ts_start.tv_sec) * 1000 +
++                               (ts_now.tv_nsec - ts_start.tv_nsec) / 1000000;
++                if (elapsed >= 1000)
++                {
++                    close(fd);
++                    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
++                    return -1;
++                }
++                continue;
++            }
++            close(fd);
++            pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
++            return -1;
++        }
++        total_sent += (size_t)n;
++    }
++
++    /* Receive reply bounded by monotonic wall-clock deadline */
++    if (reply && reply_size > 1)
++    {
++        clock_gettime(CLOCK_MONOTONIC, &ts_start);
++        do {
++            n = recv(fd, reply, reply_size - 1, 0);
++            if (n < 0 && errno == EINTR)
++            {
++                clock_gettime(CLOCK_MONOTONIC, &ts_now);
++                long elapsed = (ts_now.tv_sec - ts_start.tv_sec) * 1000 +
++                               (ts_now.tv_nsec - ts_start.tv_nsec) / 1000000;
++                if (elapsed >= max_recv_ms)
++                {
++                    n = -1;
++                    break;
++                }
++            }
++        } while (n < 0 && errno == EINTR);
++
++        if (n > 0)
++            reply[n] = '\0';
++        else
++            reply[0] = '\0';
++    }
++
++    close(fd);
++    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
++    return (reply && reply_size > 1 && n <= 0) ? -1 : 0;
++}
++
++static void bt_trim(char *s)
++{
++    size_t len;
++
++    if (!s)
++        return;
++
++    len = strlen(s);
++    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
++                       isspace((unsigned char)s[len - 1])))
++        s[--len] = '\0';
++}
++
++static bool bt_reply_ok(const char *reply, const char *prefix)
++{
++    char ok[48];
++    char wait[48];
++
++    if (!reply || !reply[0])
++        return false;
++    if (!strcasecmp(reply, "OK") || !strcasecmp(reply, "WAITINIT"))
++        return true;
++    if (strstr(reply, "FAIL"))
++        return false;
++    if (!prefix || !prefix[0])
++        return false;
++
++    snprintf(ok, sizeof(ok), "%s:OK", prefix);
++    snprintf(wait, sizeof(wait), "%s:WAITINIT", prefix);
++    return strstr(reply, ok) != NULL || strstr(reply, wait) != NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* Device list scraping (JSON-ish lines)                               */
++/* ------------------------------------------------------------------ */
++
++static bool bt_has_mac(const char *p, char sep)
++{
++    int i;
++    for (i = 0; i < 17; i++)
++    {
++        if ((i % 3) == 2)
++        {
++            if (p[i] != sep)
++                return false;
++        }
++        else if (!isxdigit((unsigned char)p[i]))
++            return false;
++    }
++    return true;
++}
++
++static bool bt_extract_mac(const char *line, char *out, size_t out_len)
++{
++    size_t i, len;
++
++    if (!line || out_len < 18)
++        return false;
++
++    len = strlen(line);
++    if (len < 17)
++        return false;
++
++    for (i = 0; i + 17 <= len; i++)
++    {
++        char sep = line[i + 2];
++        if (sep != ':' && sep != '_')
++            continue;
++        if (!bt_has_mac(&line[i], sep))
++            continue;
++
++        snprintf(out, out_len, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
++                 toupper((unsigned char)line[i + 0]), toupper((unsigned char)line[i + 1]),
++                 toupper((unsigned char)line[i + 3]), toupper((unsigned char)line[i + 4]),
++                 toupper((unsigned char)line[i + 6]), toupper((unsigned char)line[i + 7]),
++                 toupper((unsigned char)line[i + 9]), toupper((unsigned char)line[i + 10]),
++                 toupper((unsigned char)line[i + 12]), toupper((unsigned char)line[i + 13]),
++                 toupper((unsigned char)line[i + 15]), toupper((unsigned char)line[i + 16]));
++        return true;
++    }
++    return false;
++}
++
++static bool bt_json_str(const char *line, const char *key, char *out, size_t out_len)
++{
++    const char *start = strstr(line, key);
++    const char *colon, *q1, *q2;
++    size_t len;
++
++    if (!start)
++        return false;
++    colon = strchr(start, ':');
++    if (!colon)
++        return false;
++    q1 = strchr(colon, '"');
++    if (!q1)
++        return false;
++    q1++;
++    q2 = strchr(q1, '"');
++    if (!q2)
++        return false;
++    len = (size_t)(q2 - q1);
++    if (len >= out_len)
++        len = out_len - 1;
++    memcpy(out, q1, len);
++    out[len] = '\0';
++    return true;
++}
++
++static bool bt_json_int(const char *line, const char *key, int *value)
++{
++    const char *start = strstr(line, key);
++    const char *colon, *p;
++
++    if (!start)
++        return false;
++    colon = strchr(start, ':');
++    if (!colon)
++        return false;
++    p = colon + 1;
++    while (*p == ' ' || *p == '\t')
++        p++;
++    if (!isdigit((unsigned char)*p) && *p != '-')
++        return false;
++    *value = atoi(p);
++    return true;
++}
++
++static int bt_add_unique(struct bt_device *devices, int count, int max,
++                         const char *mac, const char *name, bool paired)
++{
++    int i;
++
++    if (!mac || !mac[0] || count >= max)
++        return count;
++
++    for (i = 0; i < count; i++)
++    {
++        if (!strcasecmp(devices[i].mac, mac))
++        {
++            if (paired)
++                devices[i].paired = true;
++            if (name && name[0] &&
++                (!devices[i].name[0] || !strcasecmp(devices[i].name, devices[i].mac)))
++                snprintf(devices[i].name, sizeof(devices[i].name), "%s", name);
++            return count;
++        }
++    }
++
++    snprintf(devices[count].mac, sizeof(devices[count].mac), "%s", mac);
++    if (name && name[0])
++        snprintf(devices[count].name, sizeof(devices[count].name), "%s", name);
++    else
++        snprintf(devices[count].name, sizeof(devices[count].name), "%s", mac);
++    devices[count].paired = paired;
++    return count + 1;
++}
++
++static bool bt_has_object_end(const char *line)
++{
++    bool in_quotes = false;
++    const char *p;
++
++    if (!line)
++        return false;
++
++    for (p = line; *p; p++)
++    {
++        if (*p == '\\' && *(p + 1))
++        {
++            p++; /* skip escaped character */
++            continue;
++        }
++        if (*p == '"')
++            in_quotes = !in_quotes;
++        else if (*p == '}' && !in_quotes)
++            return true;
++    }
++    return false;
++}
++
++static int bt_load_json_file(const char *path, struct bt_device *devices, int max)
++{
++    FILE *fp;
++    char line[512];
++    char mac[18] = "";
++    char name[BT_NAME_LEN] = "";
++    int paired = 0;
++    int count = 0;
++
++    fp = fopen(path, "r");
++    if (!fp)
++        return 0;
++
++    while (fgets(line, sizeof(line), fp))
++    {
++        if (strstr(line, "\"MAC\""))
++            bt_extract_mac(line, mac, sizeof(mac));
++        if (bt_json_str(line, "\"Name\"", name, sizeof(name)))
++            bt_trim(name);
++        bt_json_int(line, "\"Paired\"", &paired);
++
++        if (mac[0] && bt_has_object_end(line))
++        {
++            count = bt_add_unique(devices, count, max, mac, name, paired != 0);
++            mac[0] = '\0';
++            name[0] = '\0';
++            paired = 0;
++        }
++    }
++    fclose(fp);
++    return count;
++}
++
++static int bt_device_cmp(const void *a, const void *b)
++{
++    const struct bt_device *da = a;
++    const struct bt_device *db = b;
++
++    if (da->paired != db->paired)
++        return da->paired ? -1 : 1;
++    return strcasecmp(da->name, db->name);
++}
++
++struct scan_thread_data {
++    volatile bool finished;
++    char reply[BT_REPLY_MAX];
++};
++static struct scan_thread_data scan_td;
++
++static void *bt_scan_thread(void *arg)
++{
++    struct scan_thread_data *td = arg;
++    bt_logf("Scan thread: sending BT:SCAN\n");
++    bt_sys_command("BT:SCAN", td->reply, sizeof(td->reply));
++    bt_logf("Scan thread finished: reply '%s'\n", td->reply);
++    td->finished = true;
++    return NULL;
++}
++
++static int bt_scan(struct bt_device *devices, int count, int max)
++{
++    char reply[BT_REPLY_MAX];
++    int scanned = 0;
++    int step = 0;
++    pthread_t scan_th;
++
++    memset(&scan_td, 0, sizeof(scan_td));
++    bt_logf("bt_scan: starting discovery scan\n");
++
++    if (pthread_create(&scan_th, NULL, bt_scan_thread, &scan_td) != 0)
++    {
++        /* Fallback synchronous */
++        bt_logf("bt_scan: pthread_create failed, running synchronous\n");
++        if (bt_sys_command("BT:SCAN", reply, sizeof(reply)) != 0 ||
++            !bt_reply_ok(reply, "BT:SCAN"))
++            return count;
++        scanned = bt_load_json_file(BT_SCAN_FILE, devices, max);
++        count = scanned > 0 ? scanned : 0;
++        if (count > 1)
++            qsort(devices, count, sizeof(devices[0]), bt_device_cmp);
++        return count;
++    }
++
++    static const char *const dots[] = { "", ".", "..", "..." };
++    bool cancelled = false;
++
++    while (!scan_td.finished)
++    {
++        int elapsed_s = step / 3;
++        splashf(0, "Scanning for devices%s\nElapsed: %ds\n[Back] to stop",
++                dots[step % 4], elapsed_s);
++        step++;
++        int action = get_action(CONTEXT_STD, HZ / 3);
++        if (action == ACTION_STD_CANCEL)
++        {
++            cancelled = true;
++            splash(0, "Cancelling scan...");
++            break;
++        }
++    }
++
++    if (!cancelled)
++    {
++        pthread_join(scan_th, NULL);
++    }
++    else
++    {
++        pthread_detach(scan_th);
++        splash(HZ, "Scan cancelled");
++        return 0;
++    }
++
++    scanned = bt_load_json_file(BT_SCAN_FILE, devices, max);
++    bt_logf("bt_scan: loaded %d devices from %s\n", scanned, BT_SCAN_FILE);
++    count = scanned > 0 ? scanned : 0;
++
++    if (count > 1)
++        qsort(devices, count, sizeof(devices[0]), bt_device_cmp);
++    return count;
++}
++
++/* ------------------------------------------------------------------ */
++/* Routing                                                             */
++/* ------------------------------------------------------------------ */
++
++static void bt_copy_file(const char *src, const char *dst)
++{
++    FILE *in = fopen(src, "rb");
++    if (!in)
++        return;
++    FILE *out = fopen(dst, "wb");
++    if (!out)
++    {
++        fclose(in);
++        return;
++    }
++    char buf[512];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
++        fwrite(buf, 1, n, out);
++    fclose(out);
++    fclose(in);
++}
++
++static void bt_logf(const char *fmt, ...)
++{
++    FILE *fp = fopen(BT_LOG_FILE, "a");
++    va_list ap;
++
++    if (!fp)
++        return;
++    va_start(ap, fmt);
++    vfprintf(fp, fmt, ap);
++    va_end(ap);
++    fclose(fp);
++}
++
++static int bt_write_asound_conf(const char *mac)
++{
++    FILE *fp;
++
++    if (mac && mac[0] && !bt_is_valid_mac(mac))
++    {
++        return EINVAL;
++    }
++
++    /* Remount / read-write using direct Linux mount syscall */
++    static bool remounted = false;
++    if (!remounted)
++    {
++        mount(NULL, "/", NULL, MS_REMOUNT, NULL);
++        remounted = true;
++    }
++
++    /* Preserve /etc/asound.conf.orig if it doesn't exist and current file is stock */
++    if (access("/etc/asound.conf.orig", F_OK) != 0 && access(BT_ASOUND_CONF, F_OK) == 0)
++    {
++        FILE *orig_fp = fopen(BT_ASOUND_CONF, "r");
++        if (orig_fp)
++        {
++            char line[256];
++            bool has_rb = false;
++            while (fgets(line, sizeof(line), orig_fp))
++            {
++                if (strstr(line, "rb_bt") || strstr(line, "bluetooth"))
++                {
++                    has_rb = true;
++                    break;
++                }
++            }
++            fclose(orig_fp);
++            if (!has_rb)
++            {
++                bt_copy_file(BT_ASOUND_CONF, "/etc/asound.conf.orig");
++            }
++        }
++    }
++
++    fp = fopen(BT_ASOUND_CONF ".tmp", "w");
++    if (!fp)
++    {
++        mount(NULL, "/", NULL, MS_REMOUNT, NULL);
++        fp = fopen(BT_ASOUND_CONF ".tmp", "w");
++        if (!fp)
++            return errno ? errno : EIO;
++    }
++
++    /* The BlueZ 4 A2DP PCM is S16_LE at 44.1/48 kHz only, while Rockbox
++       feeds S32_LE; define pcm.bluetooth and wrap in pcm.rb_bt with plug. */
++    if (mac && mac[0])
++    {
++        fprintf(fp,
++                "pcm.bluetooth {\n"
++                "    type bluetooth\n"
++                "    device \"%s\"\n"
++                "    profile \"a2dp\"\n"
++                "}\n"
++                "pcm." BT_ALSA_DEVICE " {\n"
++                "    type plug\n"
++                "    slave.pcm \"bluetooth\"\n"
++                "}\n", mac);
++    }
++    else
++    {
++        fprintf(fp,
++                "pcm.bluetooth {\n"
++                "    type bluetooth\n"
++                "}\n"
++                "pcm." BT_ALSA_DEVICE " {\n"
++                "    type plug\n"
++                "    slave.pcm \"bluetooth\"\n"
++                "}\n");
++    }
++
++    if (ferror(fp))
++    {
++        int e = errno;
++        fclose(fp);
++        return e ? e : EIO;
++    }
++    fflush(fp);
++    fsync(fileno(fp));
++    fclose(fp);
++
++    if (rename(BT_ASOUND_CONF ".tmp", BT_ASOUND_CONF) != 0)
++    {
++        /* In case UBIFS rejects directory entry rename over an existing file, fallback to direct copy */
++        bt_copy_file(BT_ASOUND_CONF ".tmp", BT_ASOUND_CONF);
++        remove(BT_ASOUND_CONF ".tmp");
++    }
++
++    /* Keep SD card copy in sync */
++    bt_copy_file(BT_ASOUND_CONF, BT_ASOUND_CONF_SD);
++
++    /* Touch /usr/share/alsa/alsa.conf so ALSA sees the configuration changed */
++    utime("/usr/share/alsa/alsa.conf", NULL);
++    utime(BT_ASOUND_CONF, NULL);
++
++    /* Invalidate global ALSA cached config and reload */
++    snd_config_update_free_global();
++    snd_config_update();
++
++    return 0;
++}
++
++static bool bt_probe(const char *dev, char *err, size_t errlen)
++{
++    snd_pcm_t *p = NULL;
++    int rc;
++
++    if (err && errlen)
++        err[0] = '\0';
++
++    rc = snd_pcm_open(&p, dev, SND_PCM_STREAM_PLAYBACK, 0);
++    if (rc < 0)
++    {
++        if (err && errlen)
++            snprintf(err, errlen, "%s", snd_strerror(rc));
++        return false;
++    }
++    snd_pcm_close(p);
++    return true;
++}
++
++static void bt_arm_boot(bool arm)
++{
++    if (arm)
++    {
++        FILE *fp = fopen(BT_BOOT_ARMED_FILE, "w");
++        if (fp)
++        {
++            fputs("1\n", fp);
++            fclose(fp);
++        }
++    }
++    else
++    {
++        remove(BT_BOOT_ARMED_FILE);
++    }
++}
++
++static void bt_persist_route(const char *mac)
++{
++    char tmp[256];
++    FILE *fp = fopen(BT_ROUTE_FILE, "w");
++    if (!fp)
++        return;
++    snprintf(tmp, sizeof(tmp), "%s\n", mac ? mac : "");
++    fwrite(tmp, 1, strlen(tmp), fp);
++    fclose(fp);
++}
++
++static const char *bt_route_mac(void);
++
++static bool bt_route_to_bluetooth(const char *mac, int gen)
++{
++    char err[96];
++    int werr;
++
++    /* Fast path: if already routed to this MAC on Bluetooth, return success */
++    if (pcm_alsa_is_bt_active())
++    {
++        const char *cur = bt_route_mac();
++        if (cur && strcasecmp(cur, mac) == 0)
++            return true;
++    }
++
++    if (bt_connect_stale(gen))
++        return false;
++
++    bt_set_last_err("");
++    bt_logf("--- connect %s ---\n", mac);
++
++    pthread_mutex_lock(&bt_route_mtx);
++    if (bt_connect_stale(gen))
++    {
++        pthread_mutex_unlock(&bt_route_mtx);
++        return false;
++    }
++
++    werr = bt_write_asound_conf(mac);
++    bt_logf("write %s: %s\n", BT_ASOUND_CONF, werr ? strerror(werr) : "ok");
++
++    /* BlueZ 4 A2DP handshake can take up to 8-10 seconds to fully register */
++    bool probed = false;
++    int tries;
++    for (tries = 0; tries < 40; tries++)
++    {
++        if (bt_connect_stale(gen))
++        {
++            pthread_mutex_unlock(&bt_route_mtx);
++            return false;
++        }
++        snd_config_update_free_global();
++        snd_config_update();
++        if (bt_probe(BT_ALSA_DEVICE, err, sizeof(err)))
++        {
++            probed = true;
++            break;
++        }
++        usleep(250000); /* wait 250ms between probes (POSIX usleep) */
++    }
++
++    if (!probed)
++    {
++        char err2[96];
++        bt_logf("open '%s' failed: %s\n", BT_ALSA_DEVICE, err);
++        if (bt_probe("bluetooth", err2, sizeof(err2)))
++            bt_logf("open 'bluetooth' (raw plugin) OK\n");
++        else
++            bt_logf("open 'bluetooth' (raw plugin) failed: %s\n", err2);
++        bt_set_last_err(err[0] ? err : "Timeout waiting for A2DP sink");
++        remove(BT_ROUTE_FILE);
++        bt_arm_boot(false);
++        pthread_mutex_unlock(&bt_route_mtx);
++        return false;
++    }
++
++    bt_logf("open '%s' ok\n", BT_ALSA_DEVICE);
++    usleep(100000); /* 100ms settle delay before switching */
++
++    if (bt_connect_stale(gen))
++    {
++        remove(BT_ROUTE_FILE);
++        bt_arm_boot(false);
++        pthread_mutex_unlock(&bt_route_mtx);
++        return false;
++    }
++
++    if (pcm_alsa_try_switch_playback_device(BT_ALSA_DEVICE))
++    {
++        bt_persist_route(mac);
++        bt_arm_boot(true);
++        /* Re-apply current volume so the digital mixer applies correctly */
++        audiohw_set_volume(global_status.volume, global_status.volume);
++        pthread_mutex_unlock(&bt_route_mtx);
++        return true;
++    }
++
++    remove(BT_ROUTE_FILE);
++    bt_arm_boot(false);
++    bt_set_last_err("Failed to switch playback device");
++    pthread_mutex_unlock(&bt_route_mtx);
++    return false;
++}
++
++static void bt_route_to_local(void)
++{
++    pthread_mutex_lock(&bt_route_mtx);
++    bt_arm_boot(false);
++    remove(BT_ROUTE_FILE);
++    pcm_alsa_try_switch_playback_device(BT_LOCAL_DEVICE);
++    audiohw_set_volume(global_status.volume, global_status.volume);
++    pthread_mutex_unlock(&bt_route_mtx);
++}
++
++static const char *bt_route_mac(void)
++{
++    static char mac[18];
++    FILE *fp = fopen(BT_ROUTE_FILE, "r");
++
++    mac[0] = '\0';
++    if (!fp)
++        return NULL;
++    if (fgets(mac, sizeof(mac), fp))
++        bt_trim(mac);
++    fclose(fp);
++    return mac[0] ? mac : NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* Stack preparation & Lifecycle                                      */
++/* ------------------------------------------------------------------ */
++
++static bool bt_prepare_stack(void)
++{
++    char reply[BT_REPLY_MAX];
++    int i;
++
++    /* sys_server's BT:ON handler automatically executes /usr/bin/bt_enable itself.
++     * We avoid calling system() from Rockbox to prevent ENOMEM clone failures. */
++    for (i = 0; i < 15; i++)
++    {
++        if (bt_sys_command("BT:ON", reply, sizeof(reply)) == 0)
++        {
++            if (strstr(reply, "BT:ON:OK") != NULL || strcmp(reply, "OK") == 0)
++                return true;
++        }
++        usleep(300000);
++    }
++    return false;
++}
++
++static void bt_disconnect(void)
++{
++    atomic_store_explicit(&bt_user_disconnecting, true, memory_order_release);
++    atomic_fetch_add_explicit(&bt_connect_gen, 1, memory_order_acq_rel);
++
++    char cmd[96];
++    char reply[BT_REPLY_MAX];
++    char sel_mac[18];
++    const char *mac = bt_route_mac();
++
++    bt_get_selected_mac(sel_mac, sizeof(sel_mac));
++    if (!mac || !mac[0])
++    {
++        if (sel_mac[0])
++            mac = sel_mac;
++    }
++
++    if (mac && mac[0] && bt_is_valid_mac(mac))
++    {
++        snprintf(cmd, sizeof(cmd), "BT:DISCONNECT:%s", mac);
++        bt_sys_command(cmd, reply, sizeof(reply));
++    }
++    else
++    {
++        bt_sys_command("BT:DISCONNECT", reply, sizeof(reply));
++    }
++
++    bt_set_selected_mac(NULL);
++    bt_route_to_local();
++    atomic_store_explicit(&bt_user_disconnecting, false, memory_order_release);
++}
++
++/* ------------------------------------------------------------------ */
++/* Power Management Implementation                                    */
++/* ------------------------------------------------------------------ */
++
++bool hiby_bluetooth_is_enabled(void)
++{
++    if (bt_enabled_state == -1)
++    {
++        FILE *fp = fopen(BT_ENABLED_FILE, "r");
++        if (fp)
++        {
++            char buf[16] = {0};
++            if (fgets(buf, sizeof(buf), fp))
++            {
++                bt_trim(buf);
++                bt_enabled_state = (buf[0] == '1' || buf[0] == 'y' || buf[0] == 'Y') ? 1 : 0;
++            }
++            else
++            {
++                bt_enabled_state = 1;
++            }
++            fclose(fp);
++        }
++        else
++        {
++            /* Default to enabled so existing Bluetooth setups continue working */
++            bt_enabled_state = 1;
++        }
++    }
++    return bt_enabled_state == 1;
++}
++
++void hiby_bluetooth_set_enabled(bool enable)
++{
++    FILE *fp;
++    char reply[BT_REPLY_MAX];
++
++    bt_enabled_state = enable ? 1 : 0;
++
++    /* Persist power state */
++    fp = fopen(BT_ENABLED_FILE, "w");
++    if (fp)
++    {
++        fprintf(fp, "%d\n", enable ? 1 : 0);
++        fclose(fp);
++    }
++
++    if (!enable)
++    {
++        splash(0, "Turning Bluetooth off...");
++        /* 1. Stop audio route and disconnect any connected device */
++        bt_disconnect();
++
++        /* 2. Remove the route file so next boot stays on local DAC */
++        remove(BT_ROUTE_FILE);
++
++        /* 3. Notify sys_server to power off BT stack (it automatically runs bt_disable) */
++        bt_sys_command("BT:OFF", reply, sizeof(reply));
++
++        splash(HZ, "Bluetooth disabled");
++    }
++    else
++    {
++        splash(0, "Turning Bluetooth on...");
++        if (bt_prepare_stack())
++        {
++            splash(HZ, "Bluetooth enabled");
++        }
++        else
++        {
++            splash(HZ * 2, "Bluetooth start failed");
++        }
++    }
++}
++
++int hiby_bluetooth_toggle_power(void)
++{
++    hiby_bluetooth_set_enabled(!hiby_bluetooth_is_enabled());
++    return 0;
++}
++
++char* hiby_bluetooth_get_power_text(int item, void *data, char *buf, size_t len)
++{
++    (void)item;
++    (void)data;
++    snprintf(buf, len, "Bluetooth: %s", hiby_bluetooth_is_enabled() ? "On" : "Off");
++    return buf;
++}
++
++/* ------------------------------------------------------------------ */
++/* Output Routing Implementation                                      */
++/* ------------------------------------------------------------------ */
++
++bool hiby_bluetooth_is_audio_routed(void)
++{
++    return pcm_alsa_is_bt_active();
++}
++
++char* hiby_bluetooth_get_output_text(int item, void *data, char *buf, size_t len)
++{
++    (void)item;
++    (void)data;
++    if (pcm_alsa_is_bt_active())
++    {
++        const char *mac = bt_route_mac();
++        if (mac && mac[0])
++            snprintf(buf, len, "Audio Output: Bluetooth (%s)", mac);
++        else
++            snprintf(buf, len, "Audio Output: Bluetooth");
++    }
++    else
++    {
++        snprintf(buf, len, "Audio Output: Headphones / Line");
++    }
++    return buf;
++}
++
++int hiby_bluetooth_toggle_audio_route(void)
++{
++    if (pcm_alsa_is_bt_active())
++    {
++        bt_route_to_local();
++        splash(HZ, "Audio -> Headphones");
++    }
++    else
++    {
++        char sel_mac[18];
++        const char *mac = bt_route_mac();
++        bt_get_selected_mac(sel_mac, sizeof(sel_mac));
++        if (!mac || !mac[0])
++        {
++            if (sel_mac[0])
++                mac = sel_mac;
++        }
++
++        if (!hiby_bluetooth_is_enabled())
++        {
++            splash(HZ * 2, "Bluetooth is disabled");
++            return 0;
++        }
++
++        if (mac && mac[0])
++        {
++            struct bt_device dev;
++            memset(&dev, 0, sizeof(dev));
++            snprintf(dev.mac, sizeof(dev.mac), "%s", mac);
++            dev.paired = true;
++            snprintf(dev.name, sizeof(dev.name), "%s", mac);
++
++            bt_connect_device(&dev);
++        }
++        else
++        {
++            splash(HZ * 2, "No Bluetooth device selected");
++        }
++    }
++    return 0;
++}
++
++int hiby_bluetooth_disconnect_audio(void)
++{
++    if (pcm_alsa_is_bt_active() || bt_route_mac())
++    {
++        bt_disconnect();
++        splash(HZ, "Audio disconnected");
++    }
++    else
++    {
++        splash(HZ, "Already disconnected");
++    }
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Device UI Callbacks & Selection                                    */
++/* ------------------------------------------------------------------ */
++
++static const char *bt_action_name_cb(int item, void *data, char *buf, size_t len)
++{
++    const char **items = data;
++    if (item < 0)
++    {
++        buf[0] = '\0';
++        return buf;
++    }
++    snprintf(buf, len, "%s", items[item]);
++    return buf;
++}
++
++static const char *bt_device_name_cb(int item, void *data, char *buf, size_t len)
++{
++    struct bt_menu_data *ctx = data;
++
++    if (item < 0 || item >= ctx->count)
++    {
++        buf[0] = '\0';
++        return buf;
++    }
++
++    bool is_conn = (bt_is_selected_mac(ctx->devices[item].mac) &&
++                    pcm_alsa_is_bt_active());
++
++    if (is_conn)
++        snprintf(buf, len, "%s [Connected]", ctx->devices[item].name);
++    else
++        snprintf(buf, len, "%s", ctx->devices[item].name);
++
++    return buf;
++}
++
++static int bt_choose_device(struct bt_device *devices, int count)
++{
++    struct bt_menu_data data;
++    struct simplelist_info info;
++
++    if (count <= 0)
++    {
++        splash(HZ, "No devices");
++        return BT_PICK_CANCEL;
++    }
++
++    data.devices = devices;
++    data.count = count;
++
++    simplelist_info_init(&info, "Select Device", count, &data);
++    info.get_name = bt_device_name_cb;
++    info.selection = 0;
++    info.title_icon = Icon_Submenu;
++    simplelist_show_list(&info);
++
++    if (info.selection < 0 || info.selection >= count)
++        return BT_PICK_CANCEL;
++
++    return info.selection;
++}
++
++static void bt_connect_device(const struct bt_device *dev)
++{
++    char cmd[96];
++    char reply[BT_REPLY_MAX];
++    bool ok;
++
++    if (!dev || !dev->mac[0])
++        return;
++
++    if (!bt_is_valid_mac(dev->mac))
++    {
++        splash(HZ * 2, "Invalid MAC address");
++        return;
++    }
++
++    int gen = bt_begin_connect();
++
++    splash(0, "Connecting...");
++
++    if (!dev->paired)
++    {
++        splash(0, "Pairing device...");
++        snprintf(cmd, sizeof(cmd), "BT:PAIR:%s", dev->mac);
++        if (bt_sys_command(cmd, reply, sizeof(reply)) != 0 ||
++            !bt_reply_ok(reply, "BT:PAIR"))
++        {
++            splash(HZ * 2, "Pair failed");
++            bt_end_connect(gen, false, dev->mac);
++            return;
++        }
++        usleep(500000);
++    }
++
++    if (bt_connect_stale(gen))
++    {
++        bt_end_connect(gen, false, dev->mac);
++        return;
++    }
++
++    splash(0, "Connecting audio...");
++    snprintf(cmd, sizeof(cmd), "BT:CONNECT:%s", dev->mac);
++    ok = (bt_sys_command(cmd, reply, sizeof(reply)) == 0 &&
++          bt_reply_ok(reply, "BT:CONNECT"));
++    if (!ok)
++    {
++        splash(HZ * 2, "Connect failed");
++        bt_end_connect(gen, false, dev->mac);
++        return;
++    }
++
++    if (bt_connect_stale(gen))
++    {
++        bt_end_connect(gen, false, dev->mac);
++        return;
++    }
++
++    /* Turn off Discoverable mode once connected to save battery */
++    bt_sys_command("BT:NONDISCOVER", reply, sizeof(reply));
++
++    if (bt_connect_stale(gen))
++    {
++        bt_end_connect(gen, false, dev->mac);
++        return;
++    }
++
++    splash(0, "Configuring audio stream...");
++    button_rescan_devices();
++    if (bt_route_to_bluetooth(dev->mac, gen))
++    {
++        bt_set_selected_mac(dev->mac);
++        button_rescan_devices();
++        splash(HZ * 2, "Connected: Audio -> Bluetooth");
++        bt_end_connect(gen, true, dev->mac);
++    }
++    else
++    {
++        char err[96];
++        bt_get_last_err(err, sizeof(err));
++        splashf(HZ * 3, "Route failed: %s", err);
++        bt_end_connect(gen, false, dev->mac);
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Paired Devices Submenu                                             */
++/* ------------------------------------------------------------------ */
++
++int hiby_bluetooth_show_paired(void)
++{
++    static struct bt_device devices[BT_MAX_DEVICES];
++    int count, idx;
++    char reply[BT_REPLY_MAX];
++
++    if (!hiby_bluetooth_is_enabled())
++    {
++        /* Auto-enable Bluetooth if user opens paired devices */
++        splash(0, "Enabling Bluetooth...");
++        hiby_bluetooth_set_enabled(true);
++    }
++
++    if (!bt_prepare_stack())
++    {
++        splash(HZ * 2, "BT stack unavailable");
++        return 0;
++    }
++
++    splash(0, "Loading paired devices...");
++    if (bt_sys_command("BT:LIST", reply, sizeof(reply)) != 0)
++    {
++        splash(HZ * 2, "Failed to list devices");
++        return 0;
++    }
++
++    count = bt_load_json_file(BT_LIST_FILE, devices, BT_MAX_DEVICES);
++    if (count <= 0)
++    {
++        splash(HZ * 2, "No paired devices");
++        return 0;
++    }
++
++    while (1)
++    {
++        idx = bt_choose_device(devices, count);
++        if (idx < 0 || idx >= count)
++            break;
++
++        struct bt_device *dev = &devices[idx];
++        bool is_current = (bt_is_selected_mac(dev->mac) &&
++                           pcm_alsa_is_bt_active());
++        const char *const dev_actions[] = {
++            is_current ? "Disconnect" : "Connect",
++            "Unpair (Forget)",
++            "Device Details"
++        };
++        struct simplelist_info act_info;
++        simplelist_info_init(&act_info, dev->name, 3, (void *)dev_actions);
++        act_info.get_name = bt_action_name_cb;
++        act_info.selection = 0;
++        act_info.title_icon = Icon_Submenu;
++        simplelist_show_list(&act_info);
++
++        if (act_info.selection == 0) /* Connect / Disconnect */
++        {
++            if (is_current)
++            {
++                bt_disconnect();
++                splash(HZ, "Disconnected");
++            }
++            else
++            {
++                bt_connect_device(dev);
++            }
++            break;
++        }
++        else if (act_info.selection == 1) /* Unpair (Forget) */
++        {
++            char cmd[96];
++            char target_mac[18];
++            snprintf(target_mac, sizeof(target_mac), "%s", dev->mac);
++
++            if (!bt_is_valid_mac(target_mac))
++            {
++                splash(HZ * 2, "Invalid MAC address");
++                continue;
++            }
++
++            splash(0, "Forgetting device...");
++
++            /* 1. If currently connected or saved route, disconnect and clean up route */
++            if (is_current || bt_is_selected_mac(target_mac))
++            {
++                bt_disconnect();
++            }
++
++            const char *saved_route = bt_route_mac();
++            if (saved_route && strcasecmp(saved_route, target_mac) == 0)
++            {
++                remove(BT_ROUTE_FILE);
++                bt_arm_boot(false);
++            }
++
++            char sel[18];
++            bt_get_selected_mac(sel, sizeof(sel));
++            if (sel[0] && strcasecmp(sel, target_mac) == 0)
++            {
++                bt_set_selected_mac(NULL);
++            }
++
++            /* 2. Request sys_server to unpair */
++            snprintf(cmd, sizeof(cmd), "BT:UNPAIR:%s", target_mac);
++            bt_sys_command(cmd, reply, sizeof(reply));
++
++            /* 3. Also ask sys_server to regenerate the list */
++            bt_sys_command("BT:LIST", reply, sizeof(reply));
++
++            /* 4. Remove target device from memory array directly so UI updates immediately */
++            for (int i = idx; i < count - 1; i++)
++            {
++                devices[i] = devices[i + 1];
++            }
++            count--;
++
++            /* 5. Reload fresh devices from regenerated JSON list */
++            int fresh_count = bt_load_json_file(BT_LIST_FILE, devices, BT_MAX_DEVICES);
++            if (fresh_count >= 0)
++                count = fresh_count;
++
++            splash(HZ, "Device forgotten");
++
++            if (count <= 0)
++                break;
++        }
++        else if (act_info.selection == 2) /* Device Details */
++        {
++            struct simplelist_info d_info;
++            simplelist_info_init(&d_info, dev->name, 0, NULL);
++            simplelist_reset_lines();
++            simplelist_addline("Name: %s", dev->name);
++            simplelist_addline("MAC: %s", dev->mac);
++            simplelist_addline("Paired: Yes");
++            simplelist_addline("Connected: %s", is_current ? "Yes" : "No");
++            d_info.count = simplelist_get_line_count();
++            simplelist_show_list(&d_info);
++        }
++    }
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Search / Discovery Scan                                            */
++/* ------------------------------------------------------------------ */
++
++int hiby_bluetooth_search_devices(void)
++{
++    static struct bt_device devices[BT_MAX_DEVICES];
++    int count, idx;
++
++    if (!hiby_bluetooth_is_enabled())
++    {
++        /* Auto-enable Bluetooth if user actively initiates search */
++        hiby_bluetooth_set_enabled(true);
++    }
++
++    if (!bt_prepare_stack())
++    {
++        splash(HZ * 2, "BT stack unavailable");
++        return 0;
++    }
++
++    splash(0, "Scanning for devices...");
++    count = bt_scan(devices, 0, BT_MAX_DEVICES);
++    if (count <= 0)
++    {
++        splash(HZ * 2, "No devices found");
++        return 0;
++    }
++
++    idx = bt_choose_device(devices, count);
++    if (idx >= 0 && idx < count)
++    {
++        bt_connect_device(&devices[idx]);
++    }
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Status Screen                                                      */
++/* ------------------------------------------------------------------ */
++
++int hiby_bluetooth_show_status(void)
++{
++    struct simplelist_info info;
++    char reply[BT_REPLY_MAX];
++    char local_name[64] = "EROS Q";
++    char local_mac[32] = "Unknown";
++    char sel_mac[18];
++    const char *route_mac = bt_route_mac();
++    FILE *fp;
++
++    bt_get_selected_mac(sel_mac, sizeof(sel_mac));
++
++    /* Read local adapter name */
++    fp = fopen("/usr/resource/bt_name", "r");
++    if (fp)
++    {
++        if (fgets(local_name, sizeof(local_name), fp))
++            bt_trim(local_name);
++        fclose(fp);
++    }
++
++    /* Read local MAC address */
++    fp = fopen("/data/btmac.txt", "r");
++    if (fp)
++    {
++        if (fgets(local_mac, sizeof(local_mac), fp))
++            bt_trim(local_mac);
++        fclose(fp);
++    }
++
++    simplelist_info_init(&info, "Bluetooth Status", 0, NULL);
++    simplelist_reset_lines();
++
++    simplelist_addline("Adapter: %s", hiby_bluetooth_is_enabled() ? "Enabled" : "Disabled");
++    simplelist_addline("Name: %s", local_name);
++    simplelist_addline("MAC: %s", local_mac);
++
++    if (pcm_alsa_is_bt_active())
++    {
++        simplelist_addline("Audio Output: Bluetooth (A2DP)");
++        if (route_mac && route_mac[0])
++            simplelist_addline("Connected MAC: %s", route_mac);
++        else if (sel_mac[0])
++            simplelist_addline("Connected MAC: %s", sel_mac);
++        simplelist_addline("ALSA Device: %s", BT_ALSA_DEVICE);
++    }
++    else
++    {
++        simplelist_addline("Audio Output: Headphones / Line");
++        simplelist_addline("ALSA Device: %s", BT_LOCAL_DEVICE);
++        if (route_mac && route_mac[0])
++            simplelist_addline("Saved Sink MAC: %s", route_mac);
++    }
++
++    if (bt_sys_command("BT:LIST", reply, sizeof(reply)) == 0)
++        simplelist_addline("Stack Service: Online");
++    else
++        simplelist_addline("Stack Service: Standby / Off");
++
++    info.count = simplelist_get_line_count();
++    simplelist_show_list(&info);
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Lifecycle & Auto-connect                                           */
++/* ------------------------------------------------------------------ */
++
++static pthread_t bt_autoconnect_thread;
++static volatile bool bt_autoconnect_running = false;
++
++static void *bt_autoconnect_fn(void *arg)
++{
++    (void)arg;
++    pthread_detach(pthread_self());
++
++    int gen = atomic_load_explicit(&bt_connect_gen, memory_order_acquire);
++
++    /* Wait 2.5 seconds for Linux services, dbus, and sys_server to stabilize.
++     * Check bt_connect_stale periodically so an explicit user action aborts wait. */
++    for (int i = 0; i < 25; i++)
++    {
++        if (bt_connect_stale(gen))
++        {
++            bt_autoconnect_running = false;
++            return NULL;
++        }
++        usleep(100000);
++    }
++
++    if (!hiby_bluetooth_is_enabled() || bt_connect_stale(gen))
++    {
++        bt_autoconnect_running = false;
++        return NULL;
++    }
++
++    const char *mac = bt_route_mac();
++    if (!mac || !mac[0] || bt_connect_stale(gen))
++    {
++        bt_autoconnect_running = false;
++        return NULL;
++    }
++
++    char target_mac[18];
++    snprintf(target_mac, sizeof(target_mac), "%s", mac);
++    if (!bt_is_valid_mac(target_mac))
++        goto out;
++
++    /* Prepare BT stack quietly */
++    char reply[BT_REPLY_MAX];
++    if (bt_connect_stale(gen))
++        goto out;
++
++    bt_sys_command("BT:ON", reply, sizeof(reply));
++    if (bt_connect_stale(gen))
++        goto out;
++
++    /* Attempt connect to saved MAC */
++    char cmd[96];
++    snprintf(cmd, sizeof(cmd), "BT:CONNECT:%s", target_mac);
++    if (bt_sys_command(cmd, reply, sizeof(reply)) == 0 &&
++        bt_reply_ok(reply, "BT:CONNECT"))
++    {
++        if (bt_connect_stale(gen))
++            goto out;
++
++        bt_set_selected_mac(target_mac);
++        /* Turn off discoverability to save battery */
++        bt_sys_command("BT:NONDISCOVER", reply, sizeof(reply));
++
++        if (bt_connect_stale(gen))
++            goto out;
++
++        /* Probe and switch */
++        if (bt_route_to_bluetooth(target_mac, gen))
++        {
++            button_rescan_devices();
++            bt_logf("Autoconnect to %s SUCCESS\n", target_mac);
++        }
++        else
++        {
++            char last_err[96];
++            bt_get_last_err(last_err, sizeof(last_err));
++            bt_logf("Autoconnect route failed: %s\n", last_err);
++        }
++    }
++    else
++    {
++        bt_logf("Autoconnect to %s failed\n", target_mac);
++    }
++
++out:
++    bt_autoconnect_running = false;
++    return NULL;
++}
++
++void hiby_bluetooth_handle_disconnect(void)
++{
++    bt_set_selected_mac(NULL);
++    remove(BT_ROUTE_FILE);
++    audiohw_set_volume(global_status.volume, global_status.volume);
++    audio_pause();
++}
++
++void hiby_bluetooth_init(void)
++{
++    pcm_alsa_register_disconnect_callback(hiby_bluetooth_handle_disconnect);
++
++    if (!hiby_bluetooth_is_enabled())
++    {
++        /* Ensure disabled BT stack stays off to save battery */
++        char reply[BT_REPLY_MAX];
++        bt_sys_command("BT:OFF", reply, sizeof(reply));
++        return;
++    }
++
++    /* If a previous route was armed, auto-connect in the background */
++    if (access(BT_BOOT_ARMED_FILE, F_OK) == 0)
++    {
++        const char *mac = bt_route_mac();
++        if (mac && mac[0])
++        {
++            bt_autoconnect_running = true;
++            pthread_create(&bt_autoconnect_thread, NULL, bt_autoconnect_fn, NULL);
++        }
++    }
++}
++
++#endif /* HIBY_LINUX && EROS_Q */
+diff --git a/apps/hiby_bluetooth.h b/apps/hiby_bluetooth.h
+new file mode 100644
+index 0000000..69ba45d
+--- /dev/null
++++ b/apps/hiby_bluetooth.h
+@@ -0,0 +1,46 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___| <   |  \/    \/            \/
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\__/\__/\__/\__/
++ *                     \/            \/     \/    \/    \/   \/
++ *
++ * Bluetooth control for HiBy-hosted AIGO EROS Q (Rockbox)
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ ****************************************************************************/
++#ifndef __HIBY_BLUETOOTH_H__
++#define __HIBY_BLUETOOTH_H__
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#define BT_ENABLED_FILE "/mnt/sd_0/.rockbox/rb_bt_enabled"
++#define BT_ROUTE_FILE   "/mnt/sd_0/.rockbox/rb_bt_route"
++#define BT_BOOT_ARMED_FILE "/mnt/sd_0/.rockbox/rb_bt_armed"
++
++/* Power control */
++void  hiby_bluetooth_init(void);
++void  hiby_bluetooth_handle_disconnect(void);
++bool  hiby_bluetooth_is_enabled(void);
++void  hiby_bluetooth_set_enabled(bool enable);
++int   hiby_bluetooth_toggle_power(void);
++char* hiby_bluetooth_get_power_text(int item, void *data, char *buf, size_t len);
++
++/* Audio route management */
++bool  hiby_bluetooth_is_audio_routed(void);
++int   hiby_bluetooth_toggle_audio_route(void);
++char* hiby_bluetooth_get_output_text(int item, void *data, char *buf, size_t len);
++int   hiby_bluetooth_disconnect_audio(void);
++
++/* Device discovery and paired management */
++int   hiby_bluetooth_show_paired(void);
++int   hiby_bluetooth_search_devices(void);
++int   hiby_bluetooth_show_status(void);
++
++#endif /* __HIBY_BLUETOOTH_H__ */
+diff --git a/apps/main.c b/apps/main.c
+index 38bc189..7a862a2 100644
+--- a/apps/main.c
++++ b/apps/main.c
+@@ -48,6 +48,9 @@
+ #include "settings.h"
+ #include "backlight.h"
+ #include "status.h"
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++#include "hiby_bluetooth.h"
++#endif
+ #include "debug_menu.h"
+ #include "font.h"
+ #include "language.h"
+@@ -462,6 +465,9 @@ static void init(void)
+     shortcuts_init();
+ 
+     audio_init();
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    hiby_bluetooth_init();
++#endif
+     talk_announce_voice_invalid(); /* notify user w/ voice prompt if voice file invalid */
+     settings_apply_skins();
+ 
+@@ -775,6 +781,9 @@ static void init(void)
+ 
+     CHART(">audio_init");
+     audio_init();
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    hiby_bluetooth_init();
++#endif
+     CHART("<audio_init");
+     talk_announce_voice_invalid(); /* notify user w/ voice prompt if voice file invalid */
+ 
+diff --git a/apps/menus/exported_menus.h b/apps/menus/exported_menus.h
+index b7e9529..16be665 100644
+--- a/apps/menus/exported_menus.h
++++ b/apps/menus/exported_menus.h
+@@ -42,6 +42,9 @@ extern const struct menu_item_ex
+         audiohw_eq_tone_controls,   /* audiohw_eq_menu.c */
+ #endif
+         radio_settings_menu,        /* radio_menu.c     */
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++        hiby_bluetooth_root_item,   /* hiby_bluetooth_menu.c */
++#endif
+         theme_menu;                 /* theme_menu.c     */
+ 
+ struct browse_folder_info {
+diff --git a/apps/menus/hiby_bluetooth_menu.c b/apps/menus/hiby_bluetooth_menu.c
+new file mode 100644
+index 0000000..150de95
+--- /dev/null
++++ b/apps/menus/hiby_bluetooth_menu.c
+@@ -0,0 +1,69 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___| <   |  \/    \/            \/
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\__/\__/\__/\__/
++ *                     \/            \/     \/    \/    \/   \/
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ ****************************************************************************/
++
++#include "config.h"
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++
++#include "menu.h"
++#include "action.h"
++#include "hiby_bluetooth.h"
++
++/* Power Toggle with dynamic label (e.g. "Bluetooth: On" / "Bluetooth: Off") */
++MENUITEM_FUNCTION_DYNTEXT(bt_power_item, 0,
++                          hiby_bluetooth_toggle_power,
++                          hiby_bluetooth_get_power_text,
++                          NULL, NULL, NULL, Icon_Menu_setting);
++
++/* Paired Devices list */
++MENUITEM_FUNCTION(bt_paired_item, 0, "Paired Devices",
++                  hiby_bluetooth_show_paired, NULL, Icon_Submenu);
++
++/* Search / Scan for nearby discoverable devices */
++MENUITEM_FUNCTION(bt_search_item, 0, "Search for Devices",
++                  hiby_bluetooth_search_devices, NULL, Icon_Submenu);
++
++/* Dynamic Audio Output Routing (e.g. "Audio: Bluetooth (MAC)" / "Audio: Headphones") */
++MENUITEM_FUNCTION_DYNTEXT(bt_output_item, 0,
++                          hiby_bluetooth_toggle_audio_route,
++                          hiby_bluetooth_get_output_text,
++                          NULL, NULL, NULL, Icon_Audio);
++
++/* Disconnect audio stream and return to internal DAC */
++MENUITEM_FUNCTION(bt_disconnect_item, 0, "Disconnect Audio",
++                  hiby_bluetooth_disconnect_audio, NULL, Icon_NOICON);
++
++/* Status & Device Information Screen */
++MENUITEM_FUNCTION(bt_status_item, 0, "Bluetooth Status",
++                  hiby_bluetooth_show_status, NULL, Icon_Submenu);
++
++/* Official Rockbox Bluetooth Menu */
++MAKE_MENU(hiby_bluetooth_menu_item, "Bluetooth", NULL, Icon_Submenu,
++          &bt_power_item,
++          &bt_paired_item,
++          &bt_search_item,
++          &bt_output_item,
++          &bt_disconnect_item,
++          &bt_status_item);
++
++int hiby_bluetooth_menu(void)
++{
++    return do_menu(&hiby_bluetooth_menu_item, NULL, NULL, false);
++}
++
++MENUITEM_FUNCTION(hiby_bluetooth_root_item, 0, "Bluetooth",
++                  hiby_bluetooth_menu, NULL, Icon_Submenu);
++
++#endif /* HIBY_LINUX && EROS_Q */
+diff --git a/apps/root_menu.c b/apps/root_menu.c
+index 918669b..3179811 100644
+--- a/apps/root_menu.c
++++ b/apps/root_menu.c
+@@ -563,6 +563,9 @@ static struct menu_table menu_table[] = {
+     { "radio", &fm },
+ #endif
+     { "playlists", &playlists },
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    { "bluetooth", &hiby_bluetooth_root_item },
++#endif
+     { "plugins", &rocks_browser },
+     { "system_menu", &system_menu_ },
+     { "shortcuts", &shortcut_menu },
+diff --git a/firmware/export/config/aigoerosq.h b/firmware/export/config/aigoerosq.h
+index d9cf42b..addb078 100644
+--- a/firmware/export/config/aigoerosq.h
++++ b/firmware/export/config/aigoerosq.h
+@@ -24,6 +24,9 @@
+ #define CONFIG_KEYPAD EROSQ_PAD
+ #define HAVE_SCROLLWHEEL
+ 
++/* Enable multimedia / Bluetooth / BLE remote keys */
++#define HAVE_MULTIMEDIA_KEYS
++
+ /* define this if the target has volume keys which can be used in the lists */
+ #define HAVE_VOLUME_IN_LIST
+ 
+diff --git a/firmware/target/hosted/aigo/button-erosq.c b/firmware/target/hosted/aigo/button-erosq.c
+index 1336442..c04c407 100644
+--- a/firmware/target/hosted/aigo/button-erosq.c
++++ b/firmware/target/hosted/aigo/button-erosq.c
+@@ -18,6 +18,7 @@
+  *
+  ****************************************************************************/
+ #include <linux/input.h>
++#include <string.h>
+ 
+ #include "button.h"
+ #include "button-target.h"
+@@ -28,10 +29,74 @@
+ /*
+    /dev/input/event0: rotary encoder
+    /dev/input/event1: all keys
++   /dev/input/eventX: Bluetooth AVRCP / BLE remotes
+ */
+ 
+-int button_map(int keycode)
++int button_map_device(int keycode, const char *dev_name, int bustype)
+ {
++    (void)dev_name;
++    /* Detect external peripheral via bustype queried with EVIOCGID (BUS_BLUETOOTH or BUS_USB) */
++    bool is_external = (bustype == BUS_BLUETOOTH || bustype == BUS_USB);
++
++    /* If it is an external device (Bluetooth AVRCP headset, BLE remote, USB HID):
++     * Map to BUTTON_MULTIMEDIA_* for universal playback control across all screens.
++     * Note: KEY_POWER is deliberately excluded so external devices cannot trigger power-off. */
++    if (is_external)
++    {
++        switch(keycode)
++        {
++            case KEY_PLAYPAUSE:
++            case KEY_PLAYCD:
++            case KEY_PAUSECD:
++            case KEY_PLAY:
++            case KEY_PAUSE:
++            case KEY_SPACE:
++                return BUTTON_MULTIMEDIA_PLAYPAUSE;
++
++            case KEY_STOPCD:
++            case KEY_STOP:
++                return BUTTON_MULTIMEDIA_STOP;
++
++            case KEY_NEXTSONG:
++            case KEY_FORWARD:
++            case KEY_FASTFORWARD:
++                return BUTTON_MULTIMEDIA_NEXT;
++
++            case KEY_PREVIOUSSONG:
++            case KEY_REWIND:
++                return BUTTON_MULTIMEDIA_PREV;
++
++            case KEY_VOLUMEUP:
++                return BUTTON_MULTIMEDIA_VOLUME_UP;
++
++            case KEY_VOLUMEDOWN:
++                return BUTTON_MULTIMEDIA_VOLUME_DOWN;
++
++            /* Directional controls for BLE remotes with D-pad */
++            case KEY_UP:
++            case KEY_LEFT:
++                return BUTTON_SCROLL_BACK;
++
++            case KEY_DOWN:
++            case KEY_RIGHT:
++                return BUTTON_SCROLL_FWD;
++
++            case KEY_ENTER:
++                return BUTTON_PLAY;
++
++            case KEY_BACK:
++            case KEY_ESC:
++                return BUTTON_BACK;
++
++            case KEY_POWER:
++                return 0;
++
++            default:
++                return 0;
++        }
++    }
++
++    /* Onboard physical gpio-keys (or fallback for external devices) */
+     switch(keycode)
+     {
+         case KEY_POWER:
+@@ -41,15 +106,20 @@ int button_map(int keycode)
+             return BUTTON_MENU;
+ 
+         case KEY_BACK:
++        case KEY_ESC:
+             return BUTTON_BACK;
+ 
+         case KEY_NEXTSONG:
++        case KEY_FORWARD:
+             return BUTTON_PREV;
+ 
+         case KEY_PREVIOUSSONG:
++        case KEY_REWIND:
+             return BUTTON_NEXT;  // Yes, backwards!
+ 
+         case KEY_PLAYPAUSE:
++        case KEY_PLAY:
++        case KEY_ENTER:
+             return BUTTON_PLAY;
+ 
+         case KEY_LEFT:
+@@ -59,9 +129,11 @@ int button_map(int keycode)
+             return BUTTON_SCROLL_FWD;
+ 
+         case KEY_VOLUMEUP:
++        case KEY_UP:
+             return BUTTON_VOL_UP;
+ 
+         case KEY_VOLUMEDOWN:
++        case KEY_DOWN:
+             return BUTTON_VOL_DOWN;
+ 
+         default:
+@@ -69,6 +141,11 @@ int button_map(int keycode)
+     }
+ }
+ 
++int button_map(int keycode)
++{
++    return button_map_device(keycode, "gpio-keys", 0);
++}
++
+ bool headphones_inserted(void)
+ {
+ #ifdef BOOTLOADER
+diff --git a/firmware/target/hosted/aigo/button-target.h b/firmware/target/hosted/aigo/button-target.h
+index 44bd914..c2aef93 100644
+--- a/firmware/target/hosted/aigo/button-target.h
++++ b/firmware/target/hosted/aigo/button-target.h
+@@ -42,6 +42,8 @@
+ #define POWEROFF_BUTTON BUTTON_POWER
+ #define POWEROFF_COUNT  25
+ 
++#define HAVE_BUTTON_MAP_DEVICE
++int button_map_device(int keycode, const char *dev_name, int bustype);
+ int button_map(int keycode);
+ 
+ #endif /* _BUTTON_TARGET_H_ */
+diff --git a/firmware/target/hosted/aigo/erosqlinux_codec.c b/firmware/target/hosted/aigo/erosqlinux_codec.c
+index 2168f1a..ab89c19 100644
+--- a/firmware/target/hosted/aigo/erosqlinux_codec.c
++++ b/firmware/target/hosted/aigo/erosqlinux_codec.c
+@@ -31,6 +31,12 @@
+ #include "pcm-alsa.h"
+ #include "settings.h"
+ 
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++#include <unistd.h>
++#include <alsa/asoundlib.h>
++#include "hiby_bluetooth.h"
++#endif
++
+ #include "logf.h"
+ 
+ /*
+@@ -245,6 +251,16 @@ void audiohw_set_volume(int vol_l, int vol_r)
+     } else {
+         audiohw_set_volume_v1(vol_l, vol_r);
+     }
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    /* When routed to Bluetooth the hardware DAC volume does nothing, so
++       drive the digital mixer volume with the actual volume instead. */
++    if (pcm_alsa_is_bt_active()) {
++        int l = vol_l <= min_pcm ? min_pcm : MIN(vol_l, max_pcm);
++        int r = vol_r <= min_pcm ? min_pcm : MIN(vol_r, max_pcm);
++        pcm_set_mixer_volume(l, r);
++    }
++#endif
+ }
+ 
+ void audiohw_set_lineout_volume(int vol_l, int vol_r)
+diff --git a/firmware/target/hosted/backtrace-glibc.c b/firmware/target/hosted/backtrace-glibc.c
+index 24ad3b1..aa4b6df 100644
+--- a/firmware/target/hosted/backtrace-glibc.c
++++ b/firmware/target/hosted/backtrace-glibc.c
+@@ -49,6 +49,18 @@ void rb_backtrace(int pc, int sp, unsigned *line)
+         return;
+     }
+ 
++    FILE *crash_f = fopen("/mnt/sd_0/.rockbox/rb_crash.txt", "a");
++    if (crash_f)
++    {
++        fprintf(crash_f, "Backtrace (%d frames):\n", count);
++        for (int i = 0; i < count; i++)
++        {
++            fprintf(crash_f, "  [%d] %s\n", i, strings[i]);
++        }
++        fclose(crash_f);
++        sync();
++    }
++
+     for(int i = 0; i < count; i++)
+     {
+         lcd_putsf(0, (*line)++, "  %s", strings[i]);
+diff --git a/firmware/target/hosted/button-devinput.c b/firmware/target/hosted/button-devinput.c
+index 1c5e2ab..4f691ee 100644
+--- a/firmware/target/hosted/button-devinput.c
++++ b/firmware/target/hosted/button-devinput.c
+@@ -28,18 +28,20 @@
+ #include <fcntl.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <sys/ioctl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdatomic.h>
+ 
+ #include "kernel.h"
+ #include "sysfs.h"
+ #include "button.h"
++#include "button-devinput.h"
+ #include "panic.h"
+-
+-#ifdef HAVE_SCROLLWHEEL
+ #include "powermgmt.h"
+ #if defined(HAVE_BACKLIGHT) || defined(HAVE_BUTTON_LIGHT)
+ #include "backlight.h"
+ #endif
+-#endif /* HAVE_SCROLLWHEEL */
+ 
+ /* TODO:  HAVE_SCROLLWHEEL is a hack.  Instead of posting the exact number
+    of clicks, instead do it similar to the ipod clickwheel and post
+@@ -50,16 +52,26 @@
+    * Compute to angular velocity (degrees per second)
+ 
+  */
+-#define NR_POLL_DESC    5
++#define NR_POLL_DESC    32
+ 
+ static int num_devices = 0;
+ static struct pollfd poll_fds[NR_POLL_DESC];
++static char device_names[NR_POLL_DESC][64];
++static int device_bustypes[NR_POLL_DESC];
++static int device_button_bitmap[NR_POLL_DESC];
++static atomic_bool devinput_rescan_pending = ATOMIC_VAR_INIT(false);
+ 
+-void button_add_input_device(int i)
++static void button_add_input_device_local(int i)
+ {
++    if (i < 0 || i >= NR_POLL_DESC)
++        return;
++
+     int fd = poll_fds[i].fd;
+     if (fd >= 0)
++    {
+         close(fd);
++        poll_fds[i].fd = -1;
++    }
+ 
+     char path[32];
+     snprintf(path, sizeof(path), "/dev/input/event%d", i);
+@@ -71,29 +83,84 @@ void button_add_input_device(int i)
+         poll_fds[i].revents = 0;
+         if (num_devices <= i)
+             num_devices = i + 1;
++
++        memset(device_names[i], 0, sizeof(device_names[i]));
++        if (ioctl(fd, EVIOCGNAME(sizeof(device_names[i]) - 1), device_names[i]) < 0)
++            device_names[i][0] = '\0';
++
++        struct input_id in_id;
++        if (ioctl(fd, EVIOCGID, &in_id) == 0)
++            device_bustypes[i] = in_id.bustype;
++        else
++            device_bustypes[i] = 0;
++        device_button_bitmap[i] = 0;
++    }
++    else
++    {
++        device_names[i][0] = '\0';
++        device_bustypes[i] = 0;
++        device_button_bitmap[i] = 0;
+     }
+ }
+ 
++void button_add_input_device(int i)
++{
++    button_add_input_device_local(i);
++}
++
++void button_rescan_devices(void)
++{
++    /* Signal the tick thread to rescan descriptors without mutex locking */
++    atomic_store_explicit(&devinput_rescan_pending, true, memory_order_release);
++}
++
+ void button_init_device(void)
+ {
+     for(int i = 0; i < NR_POLL_DESC; i++)
+     {
+         poll_fds[i].fd = -1;
+-        button_add_input_device(i);
++        device_names[i][0] = '\0';
++        device_bustypes[i] = 0;
++        device_button_bitmap[i] = 0;
++        button_add_input_device_local(i);
+     }
+ }
+ 
+-void button_remove_input_device(int i)
++static int button_bitmap = 0;
++
++static void button_remove_input_device_local(int i)
+ {
++    if (i < 0 || i >= NR_POLL_DESC)
++        return;
++
+     int fd = poll_fds[i].fd;
+     if (fd < 0)
+         return;
+ 
+-    if (i == num_devices - 1)
+-        num_devices = i;
+-
+     close(fd);
+     poll_fds[i].fd = -1;
++    poll_fds[i].events = 0;
++    poll_fds[i].revents = 0;
++    device_names[i][0] = '\0';
++    device_bustypes[i] = 0;
++    device_button_bitmap[i] = 0;
++
++    while (num_devices > 0 && poll_fds[num_devices - 1].fd < 0)
++        num_devices--;
++
++    /* Recompute button bitmap from remaining devices so held internal keys are NOT released! */
++    int total_bitmap = 0;
++    for (int d = 0; d < num_devices; d++)
++        total_bitmap |= device_button_bitmap[d];
++    button_bitmap = total_bitmap;
++#ifdef BUTTON_DELAY_RELEASE
++    button_delay_release = 0;
++#endif
++}
++
++void button_remove_input_device(int i)
++{
++    button_remove_input_device_local(i);
+ }
+ 
+ void button_close_device(void)
+@@ -102,7 +169,7 @@ void button_close_device(void)
+     /* close descriptors */
+     for(int i = 0; i < NR_POLL_DESC; i++)
+     {
+-        button_remove_input_device(i);
++        button_remove_input_device_local(i);
+     }
+ }
+ 
+@@ -184,7 +251,6 @@ static void handle_touchscreen_event(__u16 code, __s32 value)
+ #endif
+ int button_read_device(BDATA)
+ {
+-    static int button_bitmap = 0;
+     struct input_event event;
+ 
+ #if defined(HAVE_BUTTON_DATA) && !defined(HAVE_TOUCHSCREEN)
+@@ -204,17 +270,68 @@ int button_read_device(BDATA)
+     }
+ #endif
+ 
++    /* Periodically scan for newly connected input devices (Bluetooth AVRCP, BLE remotes),
++     * or when notified by button_rescan_devices(). */
++    static long next_scan_tick = 0;
++    if (atomic_exchange_explicit(&devinput_rescan_pending, false, memory_order_acq_rel) || TIME_AFTER(current_tick, next_scan_tick))
++    {
++        next_scan_tick = current_tick + (HZ * 4);
++        for (int i = 0; i < NR_POLL_DESC; i++)
++        {
++            if (poll_fds[i].fd < 0)
++                button_add_input_device_local(i);
++        }
++    }
++
+     /* check if there are any events pending and process them */
+-    while(poll(poll_fds, num_devices, 0)) {
++    while(poll(poll_fds, num_devices, 0) > 0) {
+         for(int i = 0; i < num_devices; i++) {
++            if(poll_fds[i].fd < 0)
++                continue;
++
++            /* Check for device disconnection or poll error first to prevent 100% CPU infinite spin */
++            if(poll_fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                button_remove_input_device_local(i);
++                continue;
++            }
++
+             /* read only if non-blocking */
+             if(poll_fds[i].revents & POLLIN) {
+-                int size = read(poll_fds[i].fd, &event, sizeof(event));
+-                if(size == (int)sizeof(event)) {
++                ssize_t size = read(poll_fds[i].fd, &event, sizeof(event));
++                if(size == (ssize_t)sizeof(event)) {
+                     switch(event.type) {
+                     case EV_KEY: {
+                         /* map linux event code to rockbox button bitmap */
++#ifdef HAVE_BUTTON_MAP_DEVICE
++                        int bmap = button_map_device(event.code, device_names[i], device_bustypes[i]);
++#else
+                         int bmap = button_map(event.code);
++#endif
++
++#ifdef HAVE_MULTIMEDIA_KEYS
++                        if (bmap & BUTTON_MULTIMEDIA) {
++                            /* Discrete multimedia key event from Bluetooth / BLE / external headset */
++                            if (event.value == 1) {
++                                reset_poweroff_timer();
++#ifdef HAVE_BACKLIGHT
++                                backlight_on();
++#endif
++                                button_queue_post(bmap, 0);
++                            }
++                            else if (event.value == 2) {
++                                /* Autorepeat: only repeat volume keys, ignore for play/pause/skip */
++                                if (bmap == BUTTON_MULTIMEDIA_VOLUME_UP ||
++                                    bmap == BUTTON_MULTIMEDIA_VOLUME_DOWN) {
++                                    button_queue_post(bmap | BUTTON_REPEAT, 0);
++                                }
++                            }
++                            else if (event.value == 0) {
++                                /* Key release */
++                                button_queue_post(bmap | BUTTON_REL, 0);
++                            }
++                            break;
++                        }
++#endif
+ 
+                         /* event.value == 0x10000 means press
+                          * event.value == 0 means release
+@@ -238,7 +355,7 @@ int button_read_device(BDATA)
+                                 bmap &= ~BUTTON_TOUCH;
+                             }
+ #endif
+-                            button_bitmap |= bmap;
++                            device_button_bitmap[i] |= bmap;
+                         } else {
+ #if defined(HAVE_TOUCHSCREEN) && defined(BUTTON_TOUCH)
+                             /* Some touchscreens give us actual touch/untouch as a "key" */
+@@ -259,8 +376,12 @@ int button_read_device(BDATA)
+                             /* Wheel gives us press+release back to back; ignore the release */
+                             bmap &= ~(BUTTON_SCROLL_BACK|BUTTON_SCROLL_FWD);
+ #endif
+-                            button_bitmap &= ~bmap;
++                            device_button_bitmap[i] &= ~bmap;
+                         }
++                        int total_bitmap = 0;
++                        for (int d = 0; d < num_devices; d++)
++                            total_bitmap |= device_button_bitmap[d];
++                        button_bitmap = total_bitmap;
+                         break;
+                     }
+ #ifdef HAVE_TOUCHSCREEN
+@@ -279,10 +400,11 @@ int button_read_device(BDATA)
+                         break;
+                     }
+                 }
+-            }
+-            /* device was removed/disconnected — close it to stop poll returning POLLHUP forever */
+-            else if (poll_fds[i].revents & (POLLERR | POLLHUP)) {
+-                button_remove_input_device(i);
++                else if (size == 0 || (size < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
++                    /* Device disconnected or EOF */
++                    button_remove_input_device_local(i);
++                    continue;
++                }
+             }
+         }
+     }
+diff --git a/firmware/target/hosted/button-devinput.h b/firmware/target/hosted/button-devinput.h
+index 20c76ca..6bccc3b 100644
+--- a/firmware/target/hosted/button-devinput.h
++++ b/firmware/target/hosted/button-devinput.h
+@@ -24,5 +24,6 @@
+ void button_close_device(void);
+ void button_add_input_device(int i);
+ void button_remove_input_device(int i);
++void button_rescan_devices(void);
+ 
+ #endif
+diff --git a/firmware/target/hosted/pcm-alsa.c b/firmware/target/hosted/pcm-alsa.c
+index 10b379b..a650b41 100644
+--- a/firmware/target/hosted/pcm-alsa.c
++++ b/firmware/target/hosted/pcm-alsa.c
+@@ -35,6 +35,8 @@
+ 
+ #include <stdlib.h>
+ #include <stdbool.h>
++#include <unistd.h>
++#include <poll.h>
+ #include <alsa/asoundlib.h>
+ 
+ //#define LOGF_ENABLE
+@@ -45,12 +47,15 @@
+ #include "panic.h"
+ 
+ #include "pcm.h"
++#include "audio.h"
+ #include "pcm-internal.h"
+ #include "pcm_mixer.h"
+ #include "pcm_sampr.h"
+ #include "pcm_sink.h"
+ #include "audiohw.h"
++#include "settings.h"
+ #include "pcm-alsa.h"
++#include "button-devinput.h"
+ #include "fixedpoint.h"
+ 
+ #include "logf.h"
+@@ -99,7 +104,9 @@ static unsigned int xruns = 0;
+ 
+ static snd_async_handler_t *ahandler = NULL;
+ static pthread_mutex_t pcm_mtx;
++#if !defined(HIBY_LINUX) || !defined(EROS_Q)
+ static long signal_stack[SIGSTKSZ/sizeof(long)];
++#endif
+ 
+ static const char *playback_dev = DEFAULT_PLAYBACK_DEVICE;
+ 
+@@ -109,7 +116,55 @@ static const char *capture_dev = NULL;
+ static snd_pcm_stream_t current_alsa_mode;  /* SND_PCM_STREAM_PLAYBACK / _CAPTURE */
+ #endif
+ 
+-static const char *current_alsa_device;
++static char current_alsa_device[64] = "";
++static bool force_reopen = false;
++
++static void alsadev_cleanup(void);
++
++static void init_pcm_mtx_once(void)
++{
++    static bool initialized = false;
++    if (!initialized)
++    {
++        pthread_mutexattr_t attr;
++        pthread_mutexattr_init(&attr);
++        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++        pthread_mutex_init(&pcm_mtx, &attr);
++        pthread_mutexattr_destroy(&attr);
++        atexit(alsadev_cleanup);
++        initialized = true;
++    }
++}
++
++static void sink_lock(void);
++static void sink_unlock(void);
++static void open_hwdev(const char *device, snd_pcm_stream_t mode);
++static int set_hwparams(snd_pcm_t *handle, unsigned long sampr);
++static int set_swparams(snd_pcm_t *handle);
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++static inline bool bt_is_bt_device(const char *device)
++{
++    return device != NULL && (strcmp(device, "rb_bt") == 0 || strcmp(device, "bluetooth") == 0);
++}
++static int bt_consecutive_errors = 0;
++static volatile bool bt_fallback_needed = false;
++static struct timespec bt_last_write_time;
++#define BT_MAX_CONSECUTIVE_ERRORS 8
++void pcm_alsa_fallback_to_local(void);
++static pthread_mutex_t switch_mtx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t alsa_poll_ctrl_mtx = PTHREAD_MUTEX_INITIALIZER;
++
++enum pump_result {
++    PUMP_ERR_FATAL = -1,
++    PUMP_IDLE_NODATA = 0,
++    PUMP_BLOCKED_AGAIN = 1,
++    PUMP_WROTE_DATA = 2
++};
++
++static snd_pcm_uframes_t frames_remaining = 0;
++static snd_pcm_uframes_t frames_offset = 0;
++#endif
+ 
+ void pcm_alsa_set_playback_device(const char *device)
+ {
+@@ -381,18 +436,23 @@ static bool copy_frames(bool first)
+     return true;
+ }
+ 
+-static void async_callback(snd_async_handler_t *ahandler)
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++static enum pump_result pcm_pump_locked(snd_pcm_t *handle)
++#else
++static void pcm_pump_locked(snd_pcm_t *handle)
++#endif
+ {
+     int err;
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    enum pump_result pump_res = PUMP_IDLE_NODATA;
++#endif
+ 
+-    if (!ahandler) return;
+-
+-    snd_pcm_t *handle = snd_async_handler_get_pcm(ahandler);
+-
+-    if (!handle) return;
+-
+-    if (pthread_mutex_trylock(&pcm_mtx) != 0)
++    if (!handle)
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++        return PUMP_IDLE_NODATA;
++#else
+         return;
++#endif
+ 
+     snd_pcm_state_t state = snd_pcm_state(handle);
+ 
+@@ -403,44 +463,141 @@ static void async_callback(snd_async_handler_t *ahandler)
+         err = snd_pcm_recover(handle, -EPIPE, 0);
+         if (err < 0) {
+             logf("XRUN Recovery error: %s", snd_strerror(err));
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++            return PUMP_ERR_FATAL;
++#else
+             goto abort;
++#endif
+         }
+     }
+     else if (state == SND_PCM_STATE_DRAINING)
+     {
+-        logf("draining...");
+-        goto abort;
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++        if (bt_is_bt_device(playback_dev))
++        {
++            snd_pcm_drop(handle);
++            state = snd_pcm_state(handle);
++            if (state == SND_PCM_STATE_DRAINING)
++                return PUMP_BLOCKED_AGAIN;
++        }
++        else
++#endif
++        {
++            logf("draining...");
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++            return PUMP_IDLE_NODATA;
++#else
++            goto abort;
++#endif
++        }
+     }
+     else if (state == SND_PCM_STATE_SETUP)
+     {
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++        return PUMP_IDLE_NODATA;
++#else
+         goto abort;
++#endif
+     }
+ 
+ #ifdef HAVE_RECORDING
+     if (current_alsa_mode == SND_PCM_STREAM_PLAYBACK)
+     {
+ #endif
+-        while (snd_pcm_avail_update(handle) >= period_size)
++        while (1)
+         {
+-            if (copy_frames(false))
++            snd_pcm_sframes_t avail = snd_pcm_avail_update(handle);
++            if (avail < (snd_pcm_sframes_t)period_size)
++                break;
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++            if (frames_remaining == 0)
++            {
++                if (!copy_frames(false))
++                {
++                    logf("%s: No Data (%d).", __func__, state);
++                    break;
++                }
++                frames_remaining = (snd_pcm_uframes_t)period_size;
++                frames_offset = 0;
++            }
++
++            err = snd_pcm_writei(handle, (char*)frames + frames_offset * channels * sizeof(sample_t),
++                                 frames_remaining);
++            if (err == -EPIPE)
++            {
++                logf("mid underrun!");
++                xruns++;
++                err = snd_pcm_recover(handle, -EPIPE, 0);
++                if (err < 0) {
++                   logf("XRUN Recovery error: %s", snd_strerror(err));
++                   return PUMP_ERR_FATAL;
++                }
++                continue;
++            }
++            else if (err == -EAGAIN)
+             {
+-            retry:
+-                err = snd_pcm_writei(handle, frames, period_size);
+-                if (err == -EPIPE)
++                if (pump_res == PUMP_IDLE_NODATA)
++                    pump_res = PUMP_BLOCKED_AGAIN;
++                break;
++            }
++            else if (err < 0)
++            {
++                logf("Write error: %s", snd_strerror(err));
++                if (bt_is_bt_device(playback_dev))
+                 {
+-                    logf("mid underrun!");
+-                    xruns++;
+-                    err = snd_pcm_recover(handle, -EPIPE, 0);
+-                    if (err < 0) {
+-                       logf("XRUN Recovery error: %s", snd_strerror(err));
+-                       goto abort;
++                    bt_consecutive_errors++;
++                    if (bt_consecutive_errors >= BT_MAX_CONSECUTIVE_ERRORS)
++                    {
++                        bt_consecutive_errors = 0;
++                        bt_fallback_needed = true;
++                        return PUMP_ERR_FATAL;
+                     }
+-                    goto retry;
+                 }
+-                else if (err != period_size)
++                return PUMP_ERR_FATAL;
++            }
++            else
++            {
++                frames_offset += (snd_pcm_uframes_t)err;
++                frames_remaining -= (snd_pcm_uframes_t)err;
++                pump_res = PUMP_WROTE_DATA;
++                if (bt_is_bt_device(playback_dev))
+                 {
+-                    logf("Write error: written %i expected %li", err, period_size);
+-                    break;
++                    bt_consecutive_errors = 0;
++                    clock_gettime(CLOCK_MONOTONIC, &bt_last_write_time);
++                }
++            }
++#else
++            if (copy_frames(false))
++            {
++                snd_pcm_uframes_t frames_written = 0;
++                while (frames_written < (snd_pcm_uframes_t)period_size)
++                {
++                    err = snd_pcm_writei(handle, (char*)frames + frames_written * channels * sizeof(sample_t),
++                                         period_size - frames_written);
++                    if (err == -EPIPE)
++                    {
++                        logf("mid underrun!");
++                        xruns++;
++                        err = snd_pcm_recover(handle, -EPIPE, 0);
++                        if (err < 0) {
++                           logf("XRUN Recovery error: %s", snd_strerror(err));
++                           goto abort;
++                        }
++                        continue;
++                    }
++                    else if (err == -EAGAIN)
++                    {
++                        break;
++                    }
++                    else if (err < 0)
++                    {
++                        logf("Write error: %s", snd_strerror(err));
++                        break;
++                    }
++                    else
++                    {
++                        frames_written += err;
++                    }
+                 }
+             }
+             else
+@@ -448,13 +605,17 @@ static void async_callback(snd_async_handler_t *ahandler)
+                 logf("%s: No Data (%d).", __func__, state);
+                 break;
+             }
++#endif
+         }
+ #ifdef HAVE_RECORDING
+     }
+     else if (current_alsa_mode == SND_PCM_STREAM_CAPTURE)
+     {
+-        while (snd_pcm_avail_update(handle) >= period_size)
++        while (1)
+         {
++            snd_pcm_sframes_t avail = snd_pcm_avail_update(handle);
++            if (avail < (snd_pcm_sframes_t)period_size)
++                break;
+             int err = snd_pcm_readi(handle, frames, period_size);
+             if (err == -EPIPE)
+             {
+@@ -493,16 +654,250 @@ static void async_callback(snd_async_handler_t *ahandler)
+         }
+     }
+ 
++#if !defined(HIBY_LINUX) || !defined(EROS_Q)
+ abort:
++    return;
++#else
++    return pump_res;
++#endif
++}
++
++#if !defined(HIBY_LINUX) || !defined(EROS_Q)
++static void async_callback(snd_async_handler_t *ahandler)
++{
++    snd_pcm_t *cb_handle;
++
++    if (!ahandler)
++        return;
++
++    cb_handle = snd_async_handler_get_pcm(ahandler);
++    if (!cb_handle)
++        return;
++
++    if (pthread_mutex_trylock(&pcm_mtx) != 0)
++        return;
++
++    pcm_pump_locked(cb_handle);
+     pthread_mutex_unlock(&pcm_mtx);
+ }
++#endif
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++/* All playback devices on EROS_Q (local headphone DAC and Bluetooth)
++ * use this dedicated polling thread with snd_pcm_wait() and pcm_pump_locked().
++ * This completely avoids legacy ALSA SIGIO async signals, signal stacks,
++ * and stack restorer corruption. */
++static pthread_t alsa_poll_thread;
++static volatile bool alsa_poll_run;
++static volatile bool alsa_playback_active;
++static bool alsa_poll_active;
++
++static void (*bt_disconnect_cb)(void) = NULL;
++
++void pcm_alsa_register_disconnect_callback(void (*cb)(void))
++{
++    bt_disconnect_cb = cb;
++}
++
++bool pcm_alsa_is_bt_active(void)
++{
++    return bt_is_bt_device(current_alsa_device);
++}
++
++void pcm_alsa_fallback_to_local(void)
++{
++    if (!bt_is_bt_device(current_alsa_device))
++        return;
++
++    logf("BT: Falling back to local audio device");
++    pcm_alsa_try_switch_playback_device(DEFAULT_PLAYBACK_DEVICE);
++
++    /* Re-apply volume for local DAC to clear software attenuation */
++    audiohw_set_volume(global_status.volume, global_status.volume);
++
++    if (bt_disconnect_cb)
++        bt_disconnect_cb();
++}
++
++/* Safe poll wait using ALSA poll descriptors and kernel poll().
++ * Avoids snd_pcm_wait(), which inlines snd_pcm_mmap_avail() in the vendor alsa-lib
++ * and crashes with a SIGSEGV when pcm->hw.ptr is NULL (RW_INTERLEAVED access). */
++static int alsa_poll_wait(snd_pcm_t *pcm, int timeout_ms)
++{
++    struct pollfd pfds[16];
++    int count = snd_pcm_poll_descriptors_count(pcm);
++    if (count <= 0 || count > 16)
++    {
++        usleep(timeout_ms * 1000);
++        return 1;
++    }
++
++    int err = snd_pcm_poll_descriptors(pcm, pfds, count);
++    if (err < 0)
++        return err;
++
++    int poll_res = poll(pfds, count, timeout_ms);
++    if (poll_res <= 0)
++        return poll_res;
++
++    unsigned short revents = 0;
++    err = snd_pcm_poll_descriptors_revents(pcm, pfds, count, &revents);
++    if (err < 0)
++        return err;
++
++    if (revents & (POLLERR | POLLNVAL))
++        return -EIO;
++
++    return (revents & POLLOUT) ? 1 : 0;
++}
++
++static void *alsa_poll_fn(void *arg)
++{
++    (void)arg;
++    struct timespec last_write_time;
++    clock_gettime(CLOCK_MONOTONIC, &last_write_time);
++    clock_gettime(CLOCK_MONOTONIC, &bt_last_write_time);
++
++    while (alsa_poll_run)
++    {
++        /* Check fallback needed at the TOP of loop (only for BT) */
++        if (bt_fallback_needed)
++        {
++            bt_fallback_needed = false;
++            pcm_alsa_fallback_to_local();
++            break;
++        }
++
++        /* When idle (paused or stopped), sleep without polling */
++        if (!alsa_playback_active)
++        {
++            clock_gettime(CLOCK_MONOTONIC, &last_write_time);
++            clock_gettime(CLOCK_MONOTONIC, &bt_last_write_time);
++            usleep(50000); /* 50ms = 20Hz idle check, 0% CPU */
++            continue;
++        }
++
++        snd_pcm_t *p = handle;
++        if (!p || !alsa_playback_active)
++        {
++            usleep(20000);
++            continue;
++        }
++
++        snd_pcm_state_t st = snd_pcm_state(p);
++        if (st != SND_PCM_STATE_RUNNING && st != SND_PCM_STATE_PREPARED)
++        {
++            usleep(10000);
++            continue;
++        }
++
++        /* Event-driven wait: blocks in kernel until ALSA needs audio frames.
++         * Run alsa_poll_wait WITHOUT holding pcm_mtx so we never stall Rockbox
++         * audio threads or cause AB-BA deadlocks during device switches. */
++        int wait_res = alsa_poll_wait(p, 100);
++        if (!alsa_poll_run)
++            break;
++
++        /* Trylock pcm_mtx so alsa_poll_thread never blocks while the main thread
++         * holds pcm_mtx and calls alsa_poll_stop() in close_hwdev(). */
++        if (pthread_mutex_trylock(&pcm_mtx) != 0)
++        {
++            usleep(2000);
++            continue;
++        }
++
++        if (handle == p && alsa_playback_active)
++        {
++            if (wait_res < 0)
++            {
++                snd_pcm_recover(handle, wait_res, 0);
++            }
++
++            if (last_sample_rate != 0)
++            {
++                pcm_pump_locked(handle);
++            }
++        }
++        pthread_mutex_unlock(&pcm_mtx);
++
++        /* Monotonic stall detection (>3.0s without progress while actively playing) */
++        if (bt_is_bt_device(current_alsa_device))
++        {
++            struct timespec now;
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            if (alsa_playback_active)
++            {
++                long gap_ms = (now.tv_sec - bt_last_write_time.tv_sec) * 1000 +
++                              (now.tv_nsec - bt_last_write_time.tv_nsec) / 1000000;
++                if (gap_ms >= 3000)
++                {
++                    logf("BT: Stalled for %ld ms, triggering fallback", gap_ms);
++                    bt_fallback_needed = true;
++                }
++            }
++            else
++            {
++                bt_last_write_time = now;
++            }
++        }
++    }
++    alsa_poll_active = false;
++    return NULL;
++}
++
++static void alsa_poll_start(void)
++{
++    pthread_mutex_lock(&alsa_poll_ctrl_mtx);
++    if (!alsa_poll_active)
++    {
++        alsa_poll_run = true;
++        if (pthread_create(&alsa_poll_thread, NULL, alsa_poll_fn, NULL) == 0)
++            alsa_poll_active = true;
++        else
++            alsa_poll_run = false;
++    }
++    pthread_mutex_unlock(&alsa_poll_ctrl_mtx);
++}
++
++static void alsa_poll_stop(void)
++{
++    pthread_t join_thread = 0;
++    bool do_join = false;
++
++    pthread_mutex_lock(&alsa_poll_ctrl_mtx);
++    if (alsa_poll_active)
++    {
++        alsa_poll_run = false;
++        if (pthread_equal(pthread_self(), alsa_poll_thread))
++        {
++            pthread_detach(alsa_poll_thread);
++        }
++        else
++        {
++            join_thread = alsa_poll_thread;
++            do_join = true;
++        }
++        alsa_poll_active = false;
++    }
++    pthread_mutex_unlock(&alsa_poll_ctrl_mtx);
++
++    if (do_join && join_thread != 0)
++    {
++        pthread_join(join_thread, NULL);
++    }
++}
++#endif
+ 
+ static void close_hwdev(void)
+ {
+     logf("closedev (%p)", handle);
+ 
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    alsa_poll_stop();
++#endif
++
+     if (handle) {
+-        snd_pcm_drain(handle);
++        snd_pcm_drop(handle);
+ #ifdef AUDIOHW_MUTE_ON_STOP
+         audiohw_mute(true);
+ #endif
+@@ -514,7 +909,7 @@ static void close_hwdev(void)
+ 
+         handle = NULL;
+     }
+-    current_alsa_device = NULL;
++    current_alsa_device[0] = '\0';
+ 
+ #ifdef HAVE_RECORDING
+     pcm_data_rec = NULL;
+@@ -528,74 +923,213 @@ static void alsadev_cleanup(void)
+     close_hwdev();
+ }
+ 
+-static void open_hwdev(const char *device, snd_pcm_stream_t mode)
++#if !defined(HIBY_LINUX) || !defined(EROS_Q)
++static int setup_async_handler(snd_pcm_t *pcm_handle, bool panic_on_error)
++{
++    struct sigaction sa;
++    int err = snd_async_add_pcm_handler(&ahandler, pcm_handle, async_callback, NULL);
++    if (err < 0)
++    {
++        if (panic_on_error)
++            panicf("Unable to register async handler: %s", snd_strerror(err));
++        return err;
++    }
++
++    /* only modify the stack the handler runs on */
++    sigaction(SIGIO, NULL, &sa);
++    sa.sa_flags |= SA_ONSTACK | SA_RESTART;
++    err = sigaction(SIGIO, &sa, NULL);
++    if (err < 0)
++    {
++        if (panic_on_error)
++            panicf("Unable to install alternative signal stack: %s", strerror(err));
++        return err;
++    }
++    return 0;
++}
++#endif
++
++static int open_hwdev_internal(const char *device, snd_pcm_stream_t mode, bool panic_on_error)
+ {
+     int err;
+ 
+     logf("opendev %s (%p)", device, handle);
+ 
+-    if (handle && device == current_alsa_device
++    init_pcm_mtx_once();
++
++    if (!force_reopen && handle && strcmp(device, current_alsa_device) == 0
+ #ifdef HAVE_RECORDING
+         && current_alsa_mode == mode
+ #endif
+         )
+     {
+-        return;
++        return 0;
+     }
++    force_reopen = false;
+ 
+     /* Close old handle */
+     close_hwdev();
+ 
++    snd_config_update_free_global();
++    snd_config_update();
++
+     if ((err = snd_pcm_open(&handle, device, mode, 0)) < 0)
+     {
+-        panicf("%s(): Cannot open device %s: %s", __func__, device, snd_strerror(err));
++        if (panic_on_error)
++            panicf("%s(): Cannot open device %s: %s", __func__, device, snd_strerror(err));
++        return err;
+     }
+     last_sample_rate = 0;
+ 
+-    pthread_mutexattr_t attr;
+-    pthread_mutexattr_init(&attr);
+-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+-    pthread_mutex_init(&pcm_mtx, &attr);
+-
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    /* All playback devices on EROS_Q use the unified polling thread.
++     * Completely eliminate SIGIO, sigaltstack, and setup_async_handler! */
++    ahandler = NULL;
++    alsa_poll_start();
++#else
+     /* assign alternative stack for the signal handlers */
+     stack_t ss = {
+         .ss_sp = signal_stack,
+         .ss_size = sizeof(signal_stack),
+         .ss_flags = 0
+     };
+-    struct sigaction sa;
+ 
+     err = sigaltstack(&ss, NULL);
+     if (err < 0)
+     {
+-        panicf("Unable to install alternative signal stack: %s", strerror(err));
++        if (panic_on_error)
++            panicf("Unable to install alternative signal stack: %s", strerror(err));
++        return err;
+     }
+ 
+-    err = snd_async_add_pcm_handler(&ahandler, handle, async_callback, NULL);
++    err = setup_async_handler(handle, panic_on_error);
+     if (err < 0)
+-    {
+-        panicf("Unable to register async handler: %s", snd_strerror(err));
+-    }
+-
+-    /* only modify the stack the handler runs on */
+-    sigaction(SIGIO, NULL, &sa);
+-    sa.sa_flags |= SA_ONSTACK;
+-    err = sigaction(SIGIO, &sa, NULL);
+-    if (err < 0)
+-    {
+-        panicf("Unable to install alternative signal stack: %s", strerror(err));
+-    }
++        return err;
++#endif
+ 
+ #ifdef HAVE_RECORDING
+     current_alsa_mode = mode;
+ #else
+     (void)mode;
+ #endif
+-    current_alsa_device = device;
++    snprintf(current_alsa_device, sizeof(current_alsa_device), "%s", device ? device : "");
++    playback_dev = device;
++    return 0;
++}
+ 
+-    atexit(alsadev_cleanup);
++static void open_hwdev(const char *device, snd_pcm_stream_t mode)
++{
++    open_hwdev_internal(device, mode, true);
+ }
+ 
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++bool pcm_alsa_try_switch_playback_device(const char *device)
++{
++    if (!device || !*device)
++        return false;
++
++    pthread_mutex_lock(&switch_mtx);
++
++    /* Shortcut: already on target device or both are local DAC devices */
++    pthread_mutex_lock(&pcm_mtx);
++    if (handle && current_alsa_device[0] && strcmp(device, current_alsa_device) == 0)
++    {
++        pthread_mutex_unlock(&pcm_mtx);
++        pthread_mutex_unlock(&switch_mtx);
++        return true;
++    }
++    if (!bt_is_bt_device(device) && !bt_is_bt_device(current_alsa_device) && handle)
++    {
++        /* Both are local DAC devices */
++        pthread_mutex_unlock(&pcm_mtx);
++        pthread_mutex_unlock(&switch_mtx);
++        return true;
++    }
++    bool current_is_bt = bt_is_bt_device(current_alsa_device);
++    bool was_playing = alsa_playback_active;
++    pthread_mutex_unlock(&pcm_mtx);
++
++    alsa_poll_stop();
++
++    /* Open target device OUTSIDE pcm_mtx so no blocking work occurs under pcm_mtx */
++    snd_config_update_free_global();
++    snd_config_update();
++    snd_pcm_t *new_handle = NULL;
++    int err = snd_pcm_open(&new_handle, device, SND_PCM_STREAM_PLAYBACK, 0);
++    if (err < 0 || !new_handle)
++    {
++        logf("Switch to %s failed (%s)", device, snd_strerror(err));
++        if (current_is_bt && bt_is_bt_device(device))
++        {
++            /* Switching BT -> BT failed. Fallback to local DAC opened outside pcm_mtx */
++            err = snd_pcm_open(&new_handle, DEFAULT_PLAYBACK_DEVICE, SND_PCM_STREAM_PLAYBACK, 0);
++            if (err < 0 || !new_handle)
++            {
++                alsa_poll_start();
++                pthread_mutex_unlock(&switch_mtx);
++                return false;
++            }
++            device = DEFAULT_PLAYBACK_DEVICE;
++        }
++        else
++        {
++            /* Keeping existing playback device */
++            alsa_poll_start();
++            pthread_mutex_unlock(&switch_mtx);
++            return false;
++        }
++    }
++
++    /* Target handle is ready! Swap handles under pcm_mtx */
++    pthread_mutex_lock(&pcm_mtx);
++    alsa_playback_active = false;
++    bt_consecutive_errors = 0;
++    bt_fallback_needed = false;
++    frames_remaining = 0;
++    frames_offset = 0;
++
++    if (handle)
++    {
++        snd_pcm_drop(handle);
++        if (ahandler)
++        {
++            snd_async_del_handler(ahandler);
++            ahandler = NULL;
++        }
++        snd_pcm_close(handle);
++        handle = NULL;
++    }
++
++    handle = new_handle;
++    snprintf(current_alsa_device, sizeof(current_alsa_device), "%s", device);
++    playback_dev = device;
++
++    if (real_sample_rate != 0 && handle)
++    {
++        set_hwparams(handle, real_sample_rate);
++        set_swparams(handle);
++        last_sample_rate = real_sample_rate;
++    }
++
++    if (bt_is_bt_device(device))
++    {
++        clock_gettime(CLOCK_MONOTONIC, &bt_last_write_time);
++    }
++
++    if (was_playing && last_sample_rate != 0 && handle)
++    {
++        alsa_playback_active = true;
++        pcm_pump_locked(handle);
++    }
++
++    alsa_poll_start();
++
++    pthread_mutex_unlock(&pcm_mtx);
++    pthread_mutex_unlock(&switch_mtx);
++    return true;
++}
++#endif
++
+ static void sink_dma_init(void)
+ {
+     logf("PCM DMA Init");
+@@ -654,10 +1188,23 @@ static void sink_dma_stop(void)
+ {
+     logf("PCM DMA stop (%d)", snd_pcm_state(handle));
+ 
+-    int err = snd_pcm_drain(handle);
+-    if (err < 0)
+-        if (err < 0)
+-            logf("Drain failed: %s", snd_strerror(err));
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    alsa_playback_active = false;
++    if (bt_is_bt_device(current_alsa_device))
++    {
++        if (handle)
++            snd_pcm_drop(handle);
++    }
++    else
++#endif
++    {
++        if (handle)
++        {
++            int err = snd_pcm_drain(handle);
++            if (err < 0)
++                logf("Drain failed: %s", snd_strerror(err));
++        }
++    }
+ #ifdef AUDIOHW_MUTE_ON_STOP
+     audiohw_mute(true);
+ #endif
+@@ -667,6 +1214,14 @@ static void sink_dma_start(const void *addr, size_t size)
+ {
+     logf("PCM DMA start (%p %d)", addr, size);
+ 
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++    bt_consecutive_errors = 0;
++    if (bt_is_bt_device(current_alsa_device))
++    {
++        clock_gettime(CLOCK_MONOTONIC, &bt_last_write_time);
++    }
++#endif
++
+     pcm_data = addr;
+     pcm_size = size;
+ 
+@@ -682,6 +1237,9 @@ static void sink_dma_start(const void *addr, size_t size)
+         switch (state)
+         {
+             case SND_PCM_STATE_RUNNING:
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++                alsa_playback_active = true;
++#endif
+ #if defined(AUDIOHW_MUTE_ON_STOP)
+                 audiohw_mute(false);
+ #endif
+@@ -720,8 +1278,11 @@ static void sink_dma_start(const void *addr, size_t size)
+                 }
+ #else
+                 /* Fill buffer with proper sample data */
+-                while (snd_pcm_avail_update(handle) >= period_size)
++                while (1)
+                 {
++                    snd_pcm_sframes_t avail = snd_pcm_avail_update(handle);
++                    if (avail < (snd_pcm_sframes_t)period_size)
++                        break;
+                     if (copy_frames(true))
+                     {
+                         err = snd_pcm_writei(handle, frames, period_size);
+@@ -731,6 +1292,8 @@ static void sink_dma_start(const void *addr, size_t size)
+                             break;
+                         }
+                     }
++                    else
++                        break;
+                 }
+ #endif
+                 err = snd_pcm_start(handle);
+@@ -738,6 +1301,12 @@ static void sink_dma_start(const void *addr, size_t size)
+                     logf("start error: %s", snd_strerror(err));
+                     /* We will recover on the next iteration */
+                 }
++                else
++                {
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++                    alsa_playback_active = true;
++#endif
++                }
+ 
+                 break;
+             }
+diff --git a/firmware/target/hosted/pcm-alsa.h b/firmware/target/hosted/pcm-alsa.h
+index 3fa6ffe..a16a0e9 100644
+--- a/firmware/target/hosted/pcm-alsa.h
++++ b/firmware/target/hosted/pcm-alsa.h
+@@ -32,6 +32,19 @@ void pcm_set_mixer_volume(int vol_db_l, int vol_db_r);
+ 
+ /* These two should be invoked in your audiohw_preinit() call! */
+ void pcm_alsa_set_playback_device(const char *device);
++
++#if defined(HIBY_LINUX) && defined(EROS_Q)
++#include <stdbool.h>
++/* HIBY/EROS_Q: switch the live playback sink to `device` if it can be
++ * opened right now.  Returns true on success. */
++bool pcm_alsa_try_switch_playback_device(const char *device);
++/* HIBY/EROS_Q: true while playback is routed to the bluetooth PCM. */
++bool pcm_alsa_is_bt_active(void);
++/* Fall back to default local ALSA device upon Bluetooth link loss */
++void pcm_alsa_fallback_to_local(void);
++/* Register callback invoked when BT connection drops */
++void pcm_alsa_register_disconnect_callback(void (*cb)(void));
++#endif
+ #if defined(HAVE_RECORDING)
+ void pcm_alsa_set_capture_device(const char *device);
+ #endif
+diff --git a/firmware/target/hosted/system-hosted.c b/firmware/target/hosted/system-hosted.c
+index 65b035c..4407408 100644
+--- a/firmware/target/hosted/system-hosted.c
++++ b/firmware/target/hosted/system-hosted.c
+@@ -21,6 +21,8 @@
+ #include <unistd.h>
+ #include <signal.h>
+ #include <string.h>
++#include <stdio.h>
++#include <time.h>
+ #include <ucontext.h>
+ #include <backtrace.h>
+ 
+@@ -69,6 +71,50 @@ static void sig_handler(int sig, siginfo_t *siginfo, void *context)
+         lcd_putsf(0, line++, "address %p", siginfo->si_addr);
+     }
+ 
++#if defined(__mips__)
++    unsigned long ra = uc->uc_mcontext.gregs[31];
++    unsigned long t9 = uc->uc_mcontext.gregs[25];
++    lcd_putsf(0, line++, "ra:%08lx t9:%08lx", ra, t9);
++#endif
++
++    FILE *cf = fopen("/mnt/sd_0/.rockbox/rb_crash.txt", "a");
++    if (cf)
++    {
++        time_t t = time(NULL);
++        fprintf(cf, "\n=== CRASH: %s (%d) at %s", strsignal(sig), sig, ctime(&t));
++        fprintf(cf, "PC: %08lx  ADDR: %p\n", pc, siginfo->si_addr);
++#if defined(__mips__)
++        fprintf(cf, "RA: %08lx  T9: %08lx  SP: %08lx  GP: %08lx\n",
++                (unsigned long)uc->uc_mcontext.gregs[31],
++                (unsigned long)uc->uc_mcontext.gregs[25],
++                sp,
++                (unsigned long)uc->uc_mcontext.gregs[28]);
++        for (int r = 0; r < 32; r += 4)
++        {
++            fprintf(cf, "  r%02d..%02d: %08lx %08lx %08lx %08lx\n",
++                    r, r + 3,
++                    (unsigned long)uc->uc_mcontext.gregs[r],
++                    (unsigned long)uc->uc_mcontext.gregs[r+1],
++                    (unsigned long)uc->uc_mcontext.gregs[r+2],
++                    (unsigned long)uc->uc_mcontext.gregs[r+3]);
++        }
++#endif
++        if (sp)
++        {
++            unsigned long *stack_ptr = (unsigned long *)sp;
++            fprintf(cf, "Stack words at %08lx:\n", sp);
++            for (int s = 0; s < 16; s += 4)
++            {
++                fprintf(cf, "  +%02x: %08lx %08lx %08lx %08lx\n",
++                        s * 4,
++                        stack_ptr[s], stack_ptr[s+1], stack_ptr[s+2], stack_ptr[s+3]);
++            }
++        }
++        fflush(cf);
++        fclose(cf);
++        sync();
++    }
++
+     if(!triggered)
+     {
+         triggered = true;
