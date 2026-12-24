@@ -24,10 +24,10 @@ index f81261f..d93de33 100644
  cuesheet.c
 diff --git a/apps/hiby_bluetooth.c b/apps/hiby_bluetooth.c
 new file mode 100644
-index 0000000..92f4c2a
+index 0000000..a0c2964
 --- /dev/null
 +++ b/apps/hiby_bluetooth.c
-@@ -0,0 +1,1725 @@
+@@ -0,0 +1,1731 @@
 +/***************************************************************************
 + *             __________               __   ___.
 + *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -89,6 +89,8 @@ index 0000000..92f4c2a
 +#include "icon.h"
 +#include "gui/list.h"
 +#include "pcm-alsa.h"
++#include "pcm.h"
++#include "pcm_sink.h"
 +#include "button-devinput.h"
 +#include "hiby_bluetooth.h"
 +
@@ -965,6 +967,8 @@ index 0000000..92f4c2a
 +
 +    if (pcm_alsa_try_switch_playback_device(BT_ALSA_DEVICE))
 +    {
++        /* Promote the dedicated Bluetooth PCM sink as the active sink. */
++        pcm_switch_sink(PCM_SINK_BLUETOOTH);
 +        bt_persist_route(mac);
 +        bt_arm_boot(true);
 +        /* Re-apply current volume so the digital mixer applies correctly */
@@ -986,6 +990,8 @@ index 0000000..92f4c2a
 +    bt_arm_boot(false);
 +    remove(BT_ROUTE_FILE);
 +    pcm_alsa_try_switch_playback_device(BT_LOCAL_DEVICE);
++    /* Return to the builtin PCM sink. */
++    pcm_switch_sink(PCM_SINK_BUILTIN);
 +    audiohw_set_volume(global_status.volume, global_status.volume);
 +    pthread_mutex_unlock(&bt_route_mtx);
 +}
@@ -1943,7 +1949,7 @@ index 918669b..3179811 100644
      { "system_menu", &system_menu_ },
      { "shortcuts", &shortcut_menu },
 diff --git a/firmware/export/config/aigoerosq.h b/firmware/export/config/aigoerosq.h
-index d9cf42b..addb078 100644
+index d9cf42b..330706d 100644
 --- a/firmware/export/config/aigoerosq.h
 +++ b/firmware/export/config/aigoerosq.h
 @@ -24,6 +24,9 @@
@@ -1955,6 +1961,52 @@ index d9cf42b..addb078 100644
 +
  /* define this if the target has volume keys which can be used in the lists */
  #define HAVE_VOLUME_IN_LIST
+ 
+@@ -64,5 +67,8 @@
+ #define USB_VID_STR "C502"
+ #define USB_PID_STR "0023"
+ 
++/* Bluetooth (hosted HiBy sys_server backend) */
++#define HAVE_BLUETOOTH
++
+ /* Generic HiBy stuff */
+ #include "hibylinux.h"
+diff --git a/firmware/export/pcm_sink.h b/firmware/export/pcm_sink.h
+index c78d4af..b18dd1d 100644
+--- a/firmware/export/pcm_sink.h
++++ b/firmware/export/pcm_sink.h
+@@ -61,6 +61,9 @@ enum pcm_sink_ids {
+     PCM_SINK_BUILTIN = 0,
+ #ifdef USB_ENABLE_IAP
+     PCM_SINK_IAP,
++#endif
++#ifdef HAVE_BLUETOOTH
++    PCM_SINK_BLUETOOTH,
+ #endif
+     PCM_SINK_NUM
+ };
+diff --git a/firmware/pcm.c b/firmware/pcm.c
+index bea1edb..ba43d8c 100644
+--- a/firmware/pcm.c
++++ b/firmware/pcm.c
+@@ -83,12 +83,18 @@ static volatile bool pcm_is_ready[PCM_SINK_NUM] SHAREDBSS_ATTR = { false };
+ #ifdef USB_ENABLE_IAP
+ extern struct pcm_sink iap_pcm_sink;
+ #endif
++#ifdef HAVE_BLUETOOTH
++extern struct pcm_sink bluetooth_pcm_sink;
++#endif
+ 
+ static struct pcm_sink* sinks[PCM_SINK_NUM] = {
+     [PCM_SINK_BUILTIN] = &builtin_pcm_sink,
+ #ifdef USB_ENABLE_IAP
+     [PCM_SINK_IAP] = &iap_pcm_sink,
+ #endif
++#ifdef HAVE_BLUETOOTH
++    [PCM_SINK_BLUETOOTH] = &bluetooth_pcm_sink,
++#endif
+ };
+ static enum pcm_sink_ids cur_sink SHAREDBSS_ATTR = PCM_SINK_BUILTIN;
  
 diff --git a/firmware/target/hosted/aigo/button-erosq.c b/firmware/target/hosted/aigo/button-erosq.c
 index 1336442..c04c407 100644
@@ -2103,11 +2155,15 @@ index 44bd914..c2aef93 100644
  
  #endif /* _BUTTON_TARGET_H_ */
 diff --git a/firmware/target/hosted/aigo/erosqlinux_codec.c b/firmware/target/hosted/aigo/erosqlinux_codec.c
-index 2168f1a..ab89c19 100644
+index 2168f1a..43cf84d 100644
 --- a/firmware/target/hosted/aigo/erosqlinux_codec.c
 +++ b/firmware/target/hosted/aigo/erosqlinux_codec.c
-@@ -31,6 +31,12 @@
+@@ -29,8 +29,16 @@
+ #include "sysfs.h"
+ #include "alsa-controls.h"
  #include "pcm-alsa.h"
++#include "pcm.h"
++#include "pcm_sink.h"
  #include "settings.h"
  
 +#if defined(HIBY_LINUX) && defined(EROS_Q)
@@ -2119,7 +2175,7 @@ index 2168f1a..ab89c19 100644
  #include "logf.h"
  
  /*
-@@ -245,6 +251,16 @@ void audiohw_set_volume(int vol_l, int vol_r)
+@@ -245,6 +253,20 @@ void audiohw_set_volume(int vol_l, int vol_r)
      } else {
          audiohw_set_volume_v1(vol_l, vol_r);
      }
@@ -2127,7 +2183,11 @@ index 2168f1a..ab89c19 100644
 +#if defined(HIBY_LINUX) && defined(EROS_Q)
 +    /* When routed to Bluetooth the hardware DAC volume does nothing, so
 +       drive the digital mixer volume with the actual volume instead. */
++#if defined(HAVE_BLUETOOTH)
++    if (pcm_current_sink() == PCM_SINK_BLUETOOTH) {
++#else
 +    if (pcm_alsa_is_bt_active()) {
++#endif
 +        int l = vol_l <= min_pcm ? min_pcm : MIN(vol_l, max_pcm);
 +        int r = vol_r <= min_pcm ? min_pcm : MIN(vol_r, max_pcm);
 +        pcm_set_mixer_volume(l, r);
@@ -2136,29 +2196,6 @@ index 2168f1a..ab89c19 100644
  }
  
  void audiohw_set_lineout_volume(int vol_l, int vol_r)
-diff --git a/firmware/target/hosted/backtrace-glibc.c b/firmware/target/hosted/backtrace-glibc.c
-index 24ad3b1..aa4b6df 100644
---- a/firmware/target/hosted/backtrace-glibc.c
-+++ b/firmware/target/hosted/backtrace-glibc.c
-@@ -49,6 +49,18 @@ void rb_backtrace(int pc, int sp, unsigned *line)
-         return;
-     }
- 
-+    FILE *crash_f = fopen("/mnt/sd_0/.rockbox/rb_crash.txt", "a");
-+    if (crash_f)
-+    {
-+        fprintf(crash_f, "Backtrace (%d frames):\n", count);
-+        for (int i = 0; i < count; i++)
-+        {
-+            fprintf(crash_f, "  [%d] %s\n", i, strings[i]);
-+        }
-+        fclose(crash_f);
-+        sync();
-+    }
-+
-     for(int i = 0; i < count; i++)
-     {
-         lcd_putsf(0, (*line)++, "  %s", strings[i]);
 diff --git a/firmware/target/hosted/button-devinput.c b/firmware/target/hosted/button-devinput.c
 index 1c5e2ab..4f691ee 100644
 --- a/firmware/target/hosted/button-devinput.c
@@ -2446,7 +2483,7 @@ index 20c76ca..6bccc3b 100644
  
  #endif
 diff --git a/firmware/target/hosted/pcm-alsa.c b/firmware/target/hosted/pcm-alsa.c
-index 10b379b..a650b41 100644
+index 10b379b..a6af98b 100644
 --- a/firmware/target/hosted/pcm-alsa.c
 +++ b/firmware/target/hosted/pcm-alsa.c
 @@ -35,6 +35,8 @@
@@ -2653,16 +2690,16 @@ index 10b379b..a650b41 100644
 +                continue;
 +            }
 +            else if (err == -EAGAIN)
-             {
--            retry:
--                err = snd_pcm_writei(handle, frames, period_size);
--                if (err == -EPIPE)
++            {
 +                if (pump_res == PUMP_IDLE_NODATA)
 +                    pump_res = PUMP_BLOCKED_AGAIN;
 +                break;
 +            }
 +            else if (err < 0)
-+            {
+             {
+-            retry:
+-                err = snd_pcm_writei(handle, frames, period_size);
+-                if (err == -EPIPE)
 +                logf("Write error: %s", snd_strerror(err));
 +                if (bt_is_bt_device(playback_dev))
                  {
@@ -2751,7 +2788,7 @@ index 10b379b..a650b41 100644
              int err = snd_pcm_readi(handle, frames, period_size);
              if (err == -EPIPE)
              {
-@@ -493,16 +654,250 @@ static void async_callback(snd_async_handler_t *ahandler)
+@@ -493,16 +654,253 @@ static void async_callback(snd_async_handler_t *ahandler)
          }
      }
  
@@ -2812,6 +2849,9 @@ index 10b379b..a650b41 100644
 +
 +    logf("BT: Falling back to local audio device");
 +    pcm_alsa_try_switch_playback_device(DEFAULT_PLAYBACK_DEVICE);
++
++    /* Return to the builtin PCM sink. */
++    pcm_switch_sink(PCM_SINK_BUILTIN);
 +
 +    /* Re-apply volume for local DAC to clear software attenuation */
 +    audiohw_set_volume(global_status.volume, global_status.volume);
@@ -3003,7 +3043,7 @@ index 10b379b..a650b41 100644
  #ifdef AUDIOHW_MUTE_ON_STOP
          audiohw_mute(true);
  #endif
-@@ -514,7 +909,7 @@ static void close_hwdev(void)
+@@ -514,7 +912,7 @@ static void close_hwdev(void)
  
          handle = NULL;
      }
@@ -3012,7 +3052,7 @@ index 10b379b..a650b41 100644
  
  #ifdef HAVE_RECORDING
      pcm_data_rec = NULL;
-@@ -528,74 +923,213 @@ static void alsadev_cleanup(void)
+@@ -528,74 +926,213 @@ static void alsadev_cleanup(void)
      close_hwdev();
  }
  
@@ -3101,23 +3141,23 @@ index 10b379b..a650b41 100644
      if (err < 0)
      {
 -        panicf("Unable to install alternative signal stack: %s", strerror(err));
+-    }
+-
+-    err = snd_async_add_pcm_handler(&ahandler, handle, async_callback, NULL);
+-    if (err < 0)
+-    {
+-        panicf("Unable to register async handler: %s", snd_strerror(err));
 +        if (panic_on_error)
 +            panicf("Unable to install alternative signal stack: %s", strerror(err));
 +        return err;
      }
  
--    err = snd_async_add_pcm_handler(&ahandler, handle, async_callback, NULL);
-+    err = setup_async_handler(handle, panic_on_error);
-     if (err < 0)
--    {
--        panicf("Unable to register async handler: %s", snd_strerror(err));
--    }
--
 -    /* only modify the stack the handler runs on */
 -    sigaction(SIGIO, NULL, &sa);
 -    sa.sa_flags |= SA_ONSTACK;
 -    err = sigaction(SIGIO, &sa, NULL);
--    if (err < 0)
++    err = setup_async_handler(handle, panic_on_error);
+     if (err < 0)
 -    {
 -        panicf("Unable to install alternative signal stack: %s", strerror(err));
 -    }
@@ -3252,7 +3292,7 @@ index 10b379b..a650b41 100644
  static void sink_dma_init(void)
  {
      logf("PCM DMA Init");
-@@ -654,10 +1188,23 @@ static void sink_dma_stop(void)
+@@ -654,10 +1191,23 @@ static void sink_dma_stop(void)
  {
      logf("PCM DMA stop (%d)", snd_pcm_state(handle));
  
@@ -3280,7 +3320,7 @@ index 10b379b..a650b41 100644
  #ifdef AUDIOHW_MUTE_ON_STOP
      audiohw_mute(true);
  #endif
-@@ -667,6 +1214,14 @@ static void sink_dma_start(const void *addr, size_t size)
+@@ -667,6 +1217,14 @@ static void sink_dma_start(const void *addr, size_t size)
  {
      logf("PCM DMA start (%p %d)", addr, size);
  
@@ -3295,7 +3335,7 @@ index 10b379b..a650b41 100644
      pcm_data = addr;
      pcm_size = size;
  
-@@ -682,6 +1237,9 @@ static void sink_dma_start(const void *addr, size_t size)
+@@ -682,6 +1240,9 @@ static void sink_dma_start(const void *addr, size_t size)
          switch (state)
          {
              case SND_PCM_STATE_RUNNING:
@@ -3305,7 +3345,7 @@ index 10b379b..a650b41 100644
  #if defined(AUDIOHW_MUTE_ON_STOP)
                  audiohw_mute(false);
  #endif
-@@ -720,8 +1278,11 @@ static void sink_dma_start(const void *addr, size_t size)
+@@ -720,8 +1281,11 @@ static void sink_dma_start(const void *addr, size_t size)
                  }
  #else
                  /* Fill buffer with proper sample data */
@@ -3318,7 +3358,7 @@ index 10b379b..a650b41 100644
                      if (copy_frames(true))
                      {
                          err = snd_pcm_writei(handle, frames, period_size);
-@@ -731,6 +1292,8 @@ static void sink_dma_start(const void *addr, size_t size)
+@@ -731,6 +1295,8 @@ static void sink_dma_start(const void *addr, size_t size)
                              break;
                          }
                      }
@@ -3327,7 +3367,7 @@ index 10b379b..a650b41 100644
                  }
  #endif
                  err = snd_pcm_start(handle);
-@@ -738,6 +1301,12 @@ static void sink_dma_start(const void *addr, size_t size)
+@@ -738,6 +1304,12 @@ static void sink_dma_start(const void *addr, size_t size)
                      logf("start error: %s", snd_strerror(err));
                      /* We will recover on the next iteration */
                  }
@@ -3340,6 +3380,36 @@ index 10b379b..a650b41 100644
  
                  break;
              }
+@@ -788,6 +1360,29 @@ struct pcm_sink builtin_pcm_sink = {
+     },
+ };
+ 
++#ifdef HAVE_BLUETOOTH
++/* Dedicated Bluetooth audio sink (skeleton): shares the ALSA machinery for now.
++ * Subsequent chunks replace these ops with a BT-specific implementation that
++ * opens the "rb_bt" device and drops (not drains) on stop. */
++struct pcm_sink bluetooth_pcm_sink = {
++    .caps = {
++        .samprs       = hw_freq_sampr,
++        .num_samprs   = HW_NUM_FREQ,
++        .default_freq = HW_FREQ_DEFAULT,
++        .volume_type  = PCM_NATIVE_VOLUME_TYPE,
++    },
++    .ops = {
++        .init     = sink_dma_init,
++        .postinit = sink_dma_postinit,
++        .set_freq = sink_set_freq,
++        .lock     = sink_lock,
++        .unlock   = sink_unlock,
++        .play     = sink_dma_start,
++        .stop     = sink_dma_stop,
++    },
++};
++#endif
++
+ #ifdef HAVE_RECORDING
+ void pcm_rec_lock(void)
+ {
 diff --git a/firmware/target/hosted/pcm-alsa.h b/firmware/target/hosted/pcm-alsa.h
 index 3fa6ffe..a16a0e9 100644
 --- a/firmware/target/hosted/pcm-alsa.h
@@ -3364,67 +3434,3 @@ index 3fa6ffe..a16a0e9 100644
  #if defined(HAVE_RECORDING)
  void pcm_alsa_set_capture_device(const char *device);
  #endif
-diff --git a/firmware/target/hosted/system-hosted.c b/firmware/target/hosted/system-hosted.c
-index 65b035c..4407408 100644
---- a/firmware/target/hosted/system-hosted.c
-+++ b/firmware/target/hosted/system-hosted.c
-@@ -21,6 +21,8 @@
- #include <unistd.h>
- #include <signal.h>
- #include <string.h>
-+#include <stdio.h>
-+#include <time.h>
- #include <ucontext.h>
- #include <backtrace.h>
- 
-@@ -69,6 +71,50 @@ static void sig_handler(int sig, siginfo_t *siginfo, void *context)
-         lcd_putsf(0, line++, "address %p", siginfo->si_addr);
-     }
- 
-+#if defined(__mips__)
-+    unsigned long ra = uc->uc_mcontext.gregs[31];
-+    unsigned long t9 = uc->uc_mcontext.gregs[25];
-+    lcd_putsf(0, line++, "ra:%08lx t9:%08lx", ra, t9);
-+#endif
-+
-+    FILE *cf = fopen("/mnt/sd_0/.rockbox/rb_crash.txt", "a");
-+    if (cf)
-+    {
-+        time_t t = time(NULL);
-+        fprintf(cf, "\n=== CRASH: %s (%d) at %s", strsignal(sig), sig, ctime(&t));
-+        fprintf(cf, "PC: %08lx  ADDR: %p\n", pc, siginfo->si_addr);
-+#if defined(__mips__)
-+        fprintf(cf, "RA: %08lx  T9: %08lx  SP: %08lx  GP: %08lx\n",
-+                (unsigned long)uc->uc_mcontext.gregs[31],
-+                (unsigned long)uc->uc_mcontext.gregs[25],
-+                sp,
-+                (unsigned long)uc->uc_mcontext.gregs[28]);
-+        for (int r = 0; r < 32; r += 4)
-+        {
-+            fprintf(cf, "  r%02d..%02d: %08lx %08lx %08lx %08lx\n",
-+                    r, r + 3,
-+                    (unsigned long)uc->uc_mcontext.gregs[r],
-+                    (unsigned long)uc->uc_mcontext.gregs[r+1],
-+                    (unsigned long)uc->uc_mcontext.gregs[r+2],
-+                    (unsigned long)uc->uc_mcontext.gregs[r+3]);
-+        }
-+#endif
-+        if (sp)
-+        {
-+            unsigned long *stack_ptr = (unsigned long *)sp;
-+            fprintf(cf, "Stack words at %08lx:\n", sp);
-+            for (int s = 0; s < 16; s += 4)
-+            {
-+                fprintf(cf, "  +%02x: %08lx %08lx %08lx %08lx\n",
-+                        s * 4,
-+                        stack_ptr[s], stack_ptr[s+1], stack_ptr[s+2], stack_ptr[s+3]);
-+            }
-+        }
-+        fflush(cf);
-+        fclose(cf);
-+        sync();
-+    }
-+
-     if(!triggered)
-     {
-         triggered = true;
