@@ -20,7 +20,7 @@
 
 ## Features
 
-- **Full Rockbox Bluetooth Menu** (`apps/menus/hiby_bluetooth_menu.c`):
+- **Full Rockbox Bluetooth Menu** (`apps/menus/bluetooth_menu.c`):
   - **Power Toggle** (`Bluetooth: On` / `Bluetooth: Off`)
   - **Paired Devices** — view, connect, and unpair saved devices
   - **Search for Devices** — scan and pair nearby discoverable Bluetooth audio devices

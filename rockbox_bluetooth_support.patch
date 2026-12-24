@@ -1,13 +1,13 @@
 diff --git a/apps/SOURCES b/apps/SOURCES
-index f81261f..d93de33 100644
+index f81261f..2768061 100644
 --- a/apps/SOURCES
 +++ b/apps/SOURCES
 @@ -32,6 +32,9 @@ buffering.c
  voice_thread.c
  rbcodec_helpers.c
  menus/main_menu.c
-+#if defined(HIBY_LINUX) && defined(EROS_Q)
-+menus/hiby_bluetooth_menu.c
++#if defined(HAVE_BLUETOOTH)
++menus/bluetooth_menu.c
 +#endif
  menus/playback_menu.c
  menus/playlist_menu.c
@@ -16,17 +16,17 @@ index f81261f..d93de33 100644
  screens.c
  settings.c
  settings_list.c
-+#if defined(HIBY_LINUX) && defined(EROS_Q)
-+hiby_bluetooth.c
++#if defined(HAVE_BLUETOOTH)
++bluetooth.c
 +#endif
  shortcuts.c
  status.c
  cuesheet.c
-diff --git a/apps/hiby_bluetooth.c b/apps/hiby_bluetooth.c
+diff --git a/apps/bluetooth.c b/apps/bluetooth.c
 new file mode 100644
-index 0000000..a0c2964
+index 0000000..8280123
 --- /dev/null
-+++ b/apps/hiby_bluetooth.c
++++ b/apps/bluetooth.c
 @@ -0,0 +1,1731 @@
 +/***************************************************************************
 + *             __________               __   ___.
@@ -92,7 +92,7 @@ index 0000000..a0c2964
 +#include "pcm.h"
 +#include "pcm_sink.h"
 +#include "button-devinput.h"
-+#include "hiby_bluetooth.h"
++#include "bluetooth.h"
 +
 +/* Vendor control socket (set up by /etc/init.d/S50sys_server) */
 +#define BT_SYS_SOCKET   "/var/run/sys_server"
@@ -1759,11 +1759,11 @@ index 0000000..a0c2964
 +}
 +
 +#endif /* HIBY_LINUX && EROS_Q */
-diff --git a/apps/hiby_bluetooth.h b/apps/hiby_bluetooth.h
+diff --git a/apps/bluetooth.h b/apps/bluetooth.h
 new file mode 100644
 index 0000000..69ba45d
 --- /dev/null
-+++ b/apps/hiby_bluetooth.h
++++ b/apps/bluetooth.h
 @@ -0,0 +1,46 @@
 +/***************************************************************************
 + *             __________               __   ___.
@@ -1812,7 +1812,7 @@ index 0000000..69ba45d
 +
 +#endif /* __HIBY_BLUETOOTH_H__ */
 diff --git a/apps/main.c b/apps/main.c
-index 38bc189..7a862a2 100644
+index 38bc189..1375c63 100644
 --- a/apps/main.c
 +++ b/apps/main.c
 @@ -48,6 +48,9 @@
@@ -1820,7 +1820,7 @@ index 38bc189..7a862a2 100644
  #include "backlight.h"
  #include "status.h"
 +#if defined(HIBY_LINUX) && defined(EROS_Q)
-+#include "hiby_bluetooth.h"
++#include "bluetooth.h"
 +#endif
  #include "debug_menu.h"
  #include "font.h"
@@ -1845,25 +1845,11 @@ index 38bc189..7a862a2 100644
      CHART("<audio_init");
      talk_announce_voice_invalid(); /* notify user w/ voice prompt if voice file invalid */
  
-diff --git a/apps/menus/exported_menus.h b/apps/menus/exported_menus.h
-index b7e9529..16be665 100644
---- a/apps/menus/exported_menus.h
-+++ b/apps/menus/exported_menus.h
-@@ -42,6 +42,9 @@ extern const struct menu_item_ex
-         audiohw_eq_tone_controls,   /* audiohw_eq_menu.c */
- #endif
-         radio_settings_menu,        /* radio_menu.c     */
-+#if defined(HIBY_LINUX) && defined(EROS_Q)
-+        hiby_bluetooth_root_item,   /* hiby_bluetooth_menu.c */
-+#endif
-         theme_menu;                 /* theme_menu.c     */
- 
- struct browse_folder_info {
-diff --git a/apps/menus/hiby_bluetooth_menu.c b/apps/menus/hiby_bluetooth_menu.c
+diff --git a/apps/menus/bluetooth_menu.c b/apps/menus/bluetooth_menu.c
 new file mode 100644
-index 0000000..150de95
+index 0000000..9fe7564
 --- /dev/null
-+++ b/apps/menus/hiby_bluetooth_menu.c
++++ b/apps/menus/bluetooth_menu.c
 @@ -0,0 +1,69 @@
 +/***************************************************************************
 + *             __________               __   ___.
@@ -1882,11 +1868,11 @@ index 0000000..150de95
 +
 +#include "config.h"
 +
-+#if defined(HIBY_LINUX) && defined(EROS_Q)
++#if defined(HAVE_BLUETOOTH)
 +
 +#include "menu.h"
 +#include "action.h"
-+#include "hiby_bluetooth.h"
++#include "bluetooth.h"
 +
 +/* Power Toggle with dynamic label (e.g. "Bluetooth: On" / "Bluetooth: Off") */
 +MENUITEM_FUNCTION_DYNTEXT(bt_power_item, 0,
@@ -1930,20 +1916,34 @@ index 0000000..150de95
 +    return do_menu(&hiby_bluetooth_menu_item, NULL, NULL, false);
 +}
 +
-+MENUITEM_FUNCTION(hiby_bluetooth_root_item, 0, "Bluetooth",
++MENUITEM_FUNCTION(bluetooth_root_item, 0, "Bluetooth",
 +                  hiby_bluetooth_menu, NULL, Icon_Submenu);
 +
-+#endif /* HIBY_LINUX && EROS_Q */
++#endif /* HAVE_BLUETOOTH */
+diff --git a/apps/menus/exported_menus.h b/apps/menus/exported_menus.h
+index b7e9529..07a0c99 100644
+--- a/apps/menus/exported_menus.h
++++ b/apps/menus/exported_menus.h
+@@ -42,6 +42,9 @@ extern const struct menu_item_ex
+         audiohw_eq_tone_controls,   /* audiohw_eq_menu.c */
+ #endif
+         radio_settings_menu,        /* radio_menu.c     */
++#if defined(HAVE_BLUETOOTH)
++        bluetooth_root_item,   /* bluetooth_menu.c */
++#endif
+         theme_menu;                 /* theme_menu.c     */
+ 
+ struct browse_folder_info {
 diff --git a/apps/root_menu.c b/apps/root_menu.c
-index 918669b..3179811 100644
+index 918669b..c426860 100644
 --- a/apps/root_menu.c
 +++ b/apps/root_menu.c
 @@ -563,6 +563,9 @@ static struct menu_table menu_table[] = {
      { "radio", &fm },
  #endif
      { "playlists", &playlists },
-+#if defined(HIBY_LINUX) && defined(EROS_Q)
-+    { "bluetooth", &hiby_bluetooth_root_item },
++#if defined(HAVE_BLUETOOTH)
++    { "bluetooth", &bluetooth_root_item },
 +#endif
      { "plugins", &rocks_browser },
      { "system_menu", &system_menu_ },
@@ -2155,7 +2155,7 @@ index 44bd914..c2aef93 100644
  
  #endif /* _BUTTON_TARGET_H_ */
 diff --git a/firmware/target/hosted/aigo/erosqlinux_codec.c b/firmware/target/hosted/aigo/erosqlinux_codec.c
-index 2168f1a..43cf84d 100644
+index 2168f1a..595a945 100644
 --- a/firmware/target/hosted/aigo/erosqlinux_codec.c
 +++ b/firmware/target/hosted/aigo/erosqlinux_codec.c
 @@ -29,8 +29,16 @@
@@ -2169,7 +2169,7 @@ index 2168f1a..43cf84d 100644
 +#if defined(HIBY_LINUX) && defined(EROS_Q)
 +#include <unistd.h>
 +#include <alsa/asoundlib.h>
-+#include "hiby_bluetooth.h"
++#include "bluetooth.h"
 +#endif
 +
  #include "logf.h"
