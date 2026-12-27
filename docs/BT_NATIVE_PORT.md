@@ -1,0 +1,121 @@
+# EROS Q Bluetooth — Native Stack Port (HCI Passthrough)
+
+Status: **Phase 1 + stack integration complete (build-verified); on-device validation pending.**
+Branch: `native-bt-port` (based on gerrit series tip `ch8932`, Zephyr host stack).
+Fallback: old BlueZ/ALSA patch preserved on `master`.
+
+## 1. Background
+
+Rockbox admin feedback on the original BlueZ/ALSA patch:
+- Hosted ErosQ port is deprecated; native port is the future.
+- Don't create bespoke single-platform BT integrations.
+- Reuse the shared BT menu + config store from the in-flight erosqnative + rocker series.
+- Use a dedicated audio sink, not an in-place mangled ALSA sink.
+- Recommended: adapt the simulator's HCI passthrough, detach BlueZ, use the same native stack as native ports.
+
+Gerrit series (fetched via `git://git.rockbox.org/rockbox`):
+
+| Change | Content |
+|--------|---------|
+| 8927 | HAL: `bt_hal.h`, `bt_hci.h`, `bt_a2dp.h`, `bt_avrcp.h`, heap/stats, `bt_avrcp.c` |
+| 8928 | HCI drivers: `hci-erosqnative.c`, `hci-agptekrocker.c`, `uisimulator/common/hci-sim.c` |
+| 8929 | Codecs: SBC, aptX, aptX HD, LDAC |
+| 8930 | Output, settings, shared menu (`apps/bluetooth/*`, `apps/menus/bluetooth_menu.c`) |
+| 8931 | Bluedroid host stack (`lib/bluedroid/`) |
+| 8932 | Zephyr host stack (`lib/zephyr-bt/`, default) |
+
+The series base is ~824 commits newer than the old patch base (`8532749`), so the native port is built **on top of the series**, not backported.
+
+## 2. Stock firmware research (HiByOS)
+
+Source: `extracted/EROS Q （c口）_V2.1_20231209固件/upt_iso/ubifs_files/`
+
+- Init script: `etc/init.d/S40bt_init` → `/usr/bin/bt_init`.
+- `bt_init` sequence:
+  1. `dbus-daemon --config-file=/etc/dbus-1/system.conf`
+  2. `echo 1 > /sys/class/rfkill/rfkill0/state` (BT power on)
+  3. BD address from `sa_config bt_addr`; patch `/etc/csr8811.psr` (`&0001 = <mac>`)
+  4. `bccmd -t bcsp -d /dev/ttyS0 -b 115200 psload -r /etc/csr8811.psr` (load PSR)
+  5. `hciattach -s 115200 ttyS0 any 3000000` (H4 UART @ 3 MHz, creates `hci0`)
+  6. `hciconfig hci0 up`; `bccmd -t hci builddef w 1`; `hciconfig hci0 reset`
+  7. BlueZ userspace: `bluetoothd`, `bt-agent`, `bt-monitor`, `bt-media`
+- `bt_done`: `hciconfig hci0 down`, kill `bt-media`/`hciattach`/`bluetoothd`/`dbus-daemon`, `echo 0 > .../rfkill0/state`.
+- Controller: **CSR8811**, transport **UART `/dev/ttyS0`**, H4, init baud 115200 → operational 3000000.
+- Kernel: **Linux 3.10.14** (Buildroot 2014.05). `HCI_CHANNEL_USER` (kernel 3.14+) likely unavailable; `HCI_CHANNEL_RAW` or direct UART H4 is the path.
+
+## 3. Implementation
+
+### 3.1 Hosted HCI driver
+`firmware/target/hosted/aigo/hci-aigoerosq.c`
+- Implements `bt_hci.h`: `bt_hci_open(recv)`, `bt_hci_send(data,len)`, `bt_hci_close()`.
+- Opens `/dev/ttyS0` via POSIX termios, raw mode, 3 MHz (`B3000000`), no flow control.
+- RX thread frames H4 packets (event `0x04`: len at `buf[2]`; ACL `0x02`: len at `buf[3..4]`) and invokes the stack `recv` callback.
+- Modeled on `hci-erosqnative.c` (UART H4) but uses termios instead of the Ingenic UART driver.
+- Compiled under `EROS_Q && !SIMULATOR && !BOOTLOADER && HAVE_BLUETOOTH` in `firmware/SOURCES`.
+
+### 3.2 Config
+`firmware/export/config/aigoerosq.h`:
+```c
+#define HAVE_BLUETOOTH
+#define HAVE_MULTIMEDIA_KEYS
+```
+
+### 3.3 BlueZ detachment
+`hosted-bt-init.sh` (repo root):
+- rfkill on, PSR load, `hciattach` 3 MHz, `hciconfig hci0 up`.
+- Stops BlueZ userspace (`bluetoothd`, `bt-agent`, `bt-monitor`, `bt-media`, `dbus-daemon`).
+- `killall hciattach` to release `/dev/ttyS0` for Rockbox.
+- Reversible: restore stock `S40bt_init` + reboot.
+
+### 3.4 Stack / menu / audio
+All from the upstream series (no bespoke code):
+- Zephyr host stack (`lib/zephyr-bt/`), `bt_hal`, codecs, AVRCP.
+- Shared menu `apps/menus/bluetooth_menu.c` + core `apps/bluetooth/bt*.c`.
+- `bt_pcm_sink` registered in `firmware/pcm.c`; routing via `pcm_switch_sink(PCM_SINK_BLUETOOTH)`.
+- Settings keys: `global_settings.bluetooth`, `bluetooth_auto_connect`, `bluetooth_codec`.
+
+## 4. Build
+
+```
+mkdir rb-native-build && cd rb-native-build
+../rockbox-src/tools/configure --target=245 --type=n
+make -j$(nproc)
+```
+Verified: links `zephyr_bt_enable`, `bt_hal_start`, `bt_pcm_sink`, `bt_hci_open` into `rockbox.erosq`.
+
+## 5. On-device test plan (the real gate)
+
+1. Back up stock `/etc/init.d/S40bt_init`; install `hosted-bt-init.sh` as `S40bt_init` (or run manually).
+2. Flash `rb-native-build/rockbox.erosq`.
+3. Boot; check `/tmp/bt_init_ok`, `hciconfig -a hci0` before Rockbox takes over (or logs).
+4. Open Rockbox → Settings → Bluetooth. Toggle on; pair/connect an A2DP headset.
+5. Watch logs: HCI_Reset response, LE/Classic init, A2DP stream start.
+6. Audio should route via `bt_pcm_sink` (Zephyr encodes to SBC/aptX/LDAC and sends over HCI — **not** ALSA `rb_bt`).
+
+### Known risks / fallbacks
+- **Controller reset on hciattach close**: CSR8811 may lose 3 MHz H4 state when the UART line discipline closes. Symptom: no HCI response after Rockbox opens `/dev/ttyS0`. Fallback: an `HCI_CHANNEL_RAW` socket driver that keeps `hciattach`/`hci0` alive and talks through the kernel HCI layer instead of raw UART.
+- **UART not released**: `killall hciattach` may not free `/dev/ttyS0`; verify with `fuser /dev/ttyS0`.
+- **PSR/BD address**: `bccmd psload` must succeed; check `/etc/csr8811.psr` and `sa_config bt_addr`.
+- **Hosted ALSA volume/standby**: `bt_pcm_sink_volume` / `WANT_SINK_VOLUME_OVERRIDE` and the aigo ALSA `standby` op may need Phase 5 refinement if volume/power behavior is wrong.
+
+## 6. Simulator validation (pre-device)
+
+The series provides `uisimulator/common/hci-sim.c`:
+- `--bluetooth=hci0`: passthrough to host controller via `HCI_CHANNEL_USER` (needs Linux + BlueZ headers + CAP_NET_ADMIN).
+- `--bluetooth=<socket>`: connect to a virtual controller (SOCK_SEQPACKET).
+- no `--bluetooth`: stub controller (init/scan/fail paths only).
+
+This validates the shared menu, settings, stack init, and HCI framing without hardware. The aigo UART driver itself is device-only, but the HCI protocol/stack/UI are shared.
+
+### Simulator validation results (this session)
+
+- Configured agptekrocker native simulator: `../rockbox-src/tools/configure --target=239 --type=s`.
+- Build: `make -j4` succeeds; binary `sim-bt-build/rockboxui`.
+- Symbols present: `bluetooth_settings_menu`, `bt_hci_open` (sim), `zephyr_bt_enable`, `sim_bluetooth`.
+- Headless smoke run: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 6 ./rockboxui` starts Rockbox, initializes audio/video, and exits cleanly (missing theme bitmaps in the empty simdisk are harmless). No BT-stack crash with the stub controller.
+- Not yet tested: `--bluetooth=hci0` host passthrough (needs a real host controller + `CAP_NET_ADMIN`), and `--bluetooth=<socket>` virtual controller. These exercise real HCI framing and are the next sim step if a virtual BT controller (e.g. `btvirt` from BlueZ) is available.
+
+## 7. Commits
+
+- `native-bt-port`: `3fb1e6b4` aigoerosq native BT enablement (HCI driver + config + SOURCES).
+- `master`: legacy BlueZ/ALSA patch (fallback), commits `30f6a67c`, `c4b115b3`, `a4fd30ea`, outer `5b01730`, `6aae15f`, `9f03cef`.
