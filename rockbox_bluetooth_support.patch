@@ -1,5 +1,5 @@
 diff --git a/apps/SOURCES b/apps/SOURCES
-index f81261f..2768061 100644
+index f81261f7..27680611 100644
 --- a/apps/SOURCES
 +++ b/apps/SOURCES
 @@ -32,6 +32,9 @@ buffering.c
@@ -24,7 +24,7 @@ index f81261f..2768061 100644
  cuesheet.c
 diff --git a/apps/bluetooth.c b/apps/bluetooth.c
 new file mode 100644
-index 0000000..8280123
+index 00000000..82801230
 --- /dev/null
 +++ b/apps/bluetooth.c
 @@ -0,0 +1,1731 @@
@@ -1761,7 +1761,7 @@ index 0000000..8280123
 +#endif /* HIBY_LINUX && EROS_Q */
 diff --git a/apps/bluetooth.h b/apps/bluetooth.h
 new file mode 100644
-index 0000000..69ba45d
+index 00000000..69ba45de
 --- /dev/null
 +++ b/apps/bluetooth.h
 @@ -0,0 +1,46 @@
@@ -1812,7 +1812,7 @@ index 0000000..69ba45d
 +
 +#endif /* __HIBY_BLUETOOTH_H__ */
 diff --git a/apps/main.c b/apps/main.c
-index 38bc189..1375c63 100644
+index 38bc1892..1375c633 100644
 --- a/apps/main.c
 +++ b/apps/main.c
 @@ -48,6 +48,9 @@
@@ -1847,7 +1847,7 @@ index 38bc189..1375c63 100644
  
 diff --git a/apps/menus/bluetooth_menu.c b/apps/menus/bluetooth_menu.c
 new file mode 100644
-index 0000000..9fe7564
+index 00000000..9fe7564c
 --- /dev/null
 +++ b/apps/menus/bluetooth_menu.c
 @@ -0,0 +1,69 @@
@@ -1921,7 +1921,7 @@ index 0000000..9fe7564
 +
 +#endif /* HAVE_BLUETOOTH */
 diff --git a/apps/menus/exported_menus.h b/apps/menus/exported_menus.h
-index b7e9529..07a0c99 100644
+index b7e95298..07a0c99a 100644
 --- a/apps/menus/exported_menus.h
 +++ b/apps/menus/exported_menus.h
 @@ -42,6 +42,9 @@ extern const struct menu_item_ex
@@ -1935,7 +1935,7 @@ index b7e9529..07a0c99 100644
  
  struct browse_folder_info {
 diff --git a/apps/root_menu.c b/apps/root_menu.c
-index 918669b..c426860 100644
+index 918669b2..c4268605 100644
 --- a/apps/root_menu.c
 +++ b/apps/root_menu.c
 @@ -563,6 +563,9 @@ static struct menu_table menu_table[] = {
@@ -1948,8 +1948,80 @@ index 918669b..c426860 100644
      { "plugins", &rocks_browser },
      { "system_menu", &system_menu_ },
      { "shortcuts", &shortcut_menu },
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index cd1c3f20..0b88e5c5 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -256,6 +256,7 @@ target/hosted/aigo/power-erosq.c
+ target/hosted/aigo/powermgmt-erosq.c
+ #if !defined(BOOTLOADER)
+ target/hosted/aigo/erosqlinux_codec.c
++target/hosted/aigo/hci-aigoerosq.c
+ #endif
+ #endif
+ 
+diff --git a/firmware/export/bt_hci.h b/firmware/export/bt_hci.h
+new file mode 100644
+index 00000000..e1c53390
+--- /dev/null
++++ b/firmware/export/bt_hci.h
+@@ -0,0 +1,54 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2026 Marcin Bukat
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++#ifndef BT_HCI_H
++#define BT_HCI_H
++
++/* Bluetooth controller driver of the target, used by whichever host stack
++ * is built in (bt_hal.h).
++ *
++ * Packets are HCI packets as in the Core specification, Vol 4, Part E,
++ * 5.4, with the H4 packet type (BT_H4_*) in front, one whole packet in
++ * each call. Flow control is between the stack and the controller. */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define BT_H4_CMD   0x01    /* HCI command, to the controller */
++#define BT_H4_ACL   0x02    /* ACL data, both ways */
++#define BT_H4_SCO   0x03    /* synchronous data, both ways */
++#define BT_H4_EVT   0x04    /* HCI event, from the controller */
++
++/* Takes a packet from the controller, on the driver's thread. It may wait
++ * for a while. The packet is the driver's again when it returns. */
++typedef void (*bt_hci_recv_fn)(const uint8_t *packet, size_t len);
++
++/* Power the controller up and make it ready for HCI commands, its address
++ * and firmware set. Can start one thread. False if that failed. */
++bool bt_hci_open(bt_hci_recv_fn recv);
++
++/* Power the controller down. The driver's thread has ended and recv isn't
++ * called any more when this returns. */
++void bt_hci_close(void);
++
++/* Send a packet. The driver has done with it when this returns. */
++void bt_hci_send(const uint8_t *packet, size_t len);
++
++#endif /* BT_HCI_H */
 diff --git a/firmware/export/config/aigoerosq.h b/firmware/export/config/aigoerosq.h
-index d9cf42b..330706d 100644
+index d9cf42b7..330706d2 100644
 --- a/firmware/export/config/aigoerosq.h
 +++ b/firmware/export/config/aigoerosq.h
 @@ -24,6 +24,9 @@
@@ -1972,7 +2044,7 @@ index d9cf42b..330706d 100644
  /* Generic HiBy stuff */
  #include "hibylinux.h"
 diff --git a/firmware/export/pcm_sink.h b/firmware/export/pcm_sink.h
-index c78d4af..b18dd1d 100644
+index c78d4af6..b18dd1dc 100644
 --- a/firmware/export/pcm_sink.h
 +++ b/firmware/export/pcm_sink.h
 @@ -61,6 +61,9 @@ enum pcm_sink_ids {
@@ -1986,7 +2058,7 @@ index c78d4af..b18dd1d 100644
      PCM_SINK_NUM
  };
 diff --git a/firmware/pcm.c b/firmware/pcm.c
-index bea1edb..ba43d8c 100644
+index bea1edb3..ba43d8c3 100644
 --- a/firmware/pcm.c
 +++ b/firmware/pcm.c
 @@ -83,12 +83,18 @@ static volatile bool pcm_is_ready[PCM_SINK_NUM] SHAREDBSS_ATTR = { false };
@@ -2009,7 +2081,7 @@ index bea1edb..ba43d8c 100644
  static enum pcm_sink_ids cur_sink SHAREDBSS_ATTR = PCM_SINK_BUILTIN;
  
 diff --git a/firmware/target/hosted/aigo/button-erosq.c b/firmware/target/hosted/aigo/button-erosq.c
-index 1336442..c04c407 100644
+index 13364423..c04c4074 100644
 --- a/firmware/target/hosted/aigo/button-erosq.c
 +++ b/firmware/target/hosted/aigo/button-erosq.c
 @@ -18,6 +18,7 @@
@@ -2142,7 +2214,7 @@ index 1336442..c04c407 100644
  {
  #ifdef BOOTLOADER
 diff --git a/firmware/target/hosted/aigo/button-target.h b/firmware/target/hosted/aigo/button-target.h
-index 44bd914..c2aef93 100644
+index 44bd9147..c2aef937 100644
 --- a/firmware/target/hosted/aigo/button-target.h
 +++ b/firmware/target/hosted/aigo/button-target.h
 @@ -42,6 +42,8 @@
@@ -2155,7 +2227,7 @@ index 44bd914..c2aef93 100644
  
  #endif /* _BUTTON_TARGET_H_ */
 diff --git a/firmware/target/hosted/aigo/erosqlinux_codec.c b/firmware/target/hosted/aigo/erosqlinux_codec.c
-index 2168f1a..595a945 100644
+index 2168f1a0..595a9458 100644
 --- a/firmware/target/hosted/aigo/erosqlinux_codec.c
 +++ b/firmware/target/hosted/aigo/erosqlinux_codec.c
 @@ -29,8 +29,16 @@
@@ -2196,8 +2268,247 @@ index 2168f1a..595a945 100644
  }
  
  void audiohw_set_lineout_volume(int vol_l, int vol_r)
+diff --git a/firmware/target/hosted/aigo/hci-aigoerosq.c b/firmware/target/hosted/aigo/hci-aigoerosq.c
+new file mode 100644
+index 00000000..41a7b1d2
+--- /dev/null
++++ b/firmware/target/hosted/aigo/hci-aigoerosq.c
+@@ -0,0 +1,233 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Hosted (HiBy Linux) HCI driver for the AIGO EROS Q (CSR8811).
++ *
++ * Talks H4 over /dev/ttyS0 at 3 MHz, mirroring hci-erosqnative.c but
++ * using POSIX termios instead of the Ingenic UART driver. BlueZ must be
++ * detached (bluetoothd etc. not running) so Rockbox owns the controller.
++ *
++ * Phase 1: smoke-test build + controller reset verification.
++ ****************************************************************************/
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <termios.h>
++#include <unistd.h>
++
++#include "bt_hci.h"
++#include "kernel.h"
++#include "panic.h"
++#include "thread.h"
++
++#define HCI_DEV "/dev/ttyS0"
++#define HCI_BAUD 3000000
++
++#define HCI_RECV_BUF_SIZE 1026
++#define HCI_STACK_SIZE (DEFAULT_STACK_SIZE + HCI_RECV_BUF_SIZE)
++
++static int hci_fd = -1;
++static bt_hci_recv_fn hci_recv_cb = NULL;
++static volatile bool hci_running = false;
++static long hci_thread_stack[HCI_STACK_SIZE / sizeof(long)];
++static unsigned int hci_thread_id = 0;
++
++/* --- termios helpers --- */
++
++static speed_t baud_to_speed(int baud)
++{
++    switch (baud) {
++        case 9600:   return B9600;
++        case 19200:  return B19200;
++        case 38400:  return B38400;
++        case 57600:  return B57600;
++        case 115200: return B115200;
++        case 230400: return B230400;
++        case 460800: return B460800;
++        case 921600: return B921600;
++        /* 3000000 is not a standard termios constant on glibc; use
++         * B3000000 if available, else fall back to custom (cfsetospeed
++         * with the numeric value). */
++#ifdef B3000000
++        case 3000000: return B3000000;
++#endif
++        default:     return B0;
++    }
++}
++
++static bool hci_open_port(void)
++{
++    hci_fd = open(HCI_DEV, O_RDWR | O_NOCTTY | O_SYNC);
++    if (hci_fd < 0) {
++        fprintf(stderr, "hci-aigo: open %s failed: %s\n", HCI_DEV, strerror(errno));
++        return false;
++    }
++
++    struct termios tio;
++    memset(&tio, 0, sizeof(tio));
++    if (tcgetattr(hci_fd, &tio) != 0) {
++        fprintf(stderr, "hci-aigo: tcgetattr failed: %s\n", strerror(errno));
++        close(hci_fd);
++        hci_fd = -1;
++        return false;
++    }
++
++    cfmakeraw(&tio);
++    tio.c_cflag |= CLOCAL | CREAD;
++    tio.c_cflag &= ~CRTSCTS;   /* no flow control (H4) */
++    tio.c_cc[VMIN] = 1;
++    tio.c_cc[VTIME] = 0;
++
++    speed_t sp = baud_to_speed(HCI_BAUD);
++    if (sp == B0) {
++        /* non-standard baud: set via cfsetspeed with numeric value */
++        cfsetispeed(&tio, HCI_BAUD);
++        cfsetospeed(&tio, HCI_BAUD);
++    } else {
++        cfsetispeed(&tio, sp);
++        cfsetospeed(&tio, sp);
++    }
++
++    if (tcsetattr(hci_fd, TCSANOW, &tio) != 0) {
++        fprintf(stderr, "hci-aigo: tcsetattr failed: %s\n", strerror(errno));
++        close(hci_fd);
++        hci_fd = -1;
++        return false;
++    }
++
++    tcflush(hci_fd, TCIOFLUSH);
++    return true;
++}
++
++/* --- RX thread --- */
++
++static void hci_rx_thread(void)
++{
++    uint8_t buf[HCI_RECV_BUF_SIZE];
++    size_t pos = 0;
++    size_t expected = 0;
++
++    while (hci_running) {
++        /* Read one byte at a time to frame H4 packets */
++        uint8_t b;
++        ssize_t r = read(hci_fd, &b, 1);
++        if (r <= 0) {
++            if (r == 0) {
++                /* EOF; controller gone */
++                break;
++            }
++            if (errno == EINTR || errno == EAGAIN)
++                continue;
++            fprintf(stderr, "hci-aigo: read error: %s\n", strerror(errno));
++            break;
++        }
++
++        if (pos == 0) {
++            /* first byte = packet indicator */
++            buf[pos++] = b;
++            /* determine expected length */
++            /* read header bytes */
++            continue;
++        }
++
++        buf[pos++] = b;
++
++        /* Determine expected total length once header is in */
++        if (expected == 0 && pos >= 2) {
++            switch (buf[0]) {
++                case 0x02: /* ACL data */
++                    if (pos >= 5)
++                        expected = 5 + ((buf[3] | (buf[4] << 8)));
++                    break;
++                case 0x04: /* HCI event */
++                    if (pos >= 3)
++                        expected = 3 + buf[2];
++                    break;
++                case 0x01: /* command (not expected from controller) */
++                case 0x03: /* SCO */
++                default:
++                    /* unknown; reset */
++                    pos = 0;
++                    expected = 0;
++                    break;
++            }
++        }
++
++        if (expected > 0 && pos >= expected) {
++            if (hci_recv_cb)
++                hci_recv_cb(buf, pos);
++            pos = 0;
++            expected = 0;
++        }
++
++        if (pos >= sizeof(buf)) {
++            /* overflow guard */
++            pos = 0;
++            expected = 0;
++        }
++    }
++
++    hci_running = false;
++    thread_exit();
++}
++
++/* --- bt_hci interface --- */
++
++bool bt_hci_open(bt_hci_recv_fn recv)
++{
++    if (!hci_open_port()) {
++        return false;
++    }
++
++    hci_recv_cb = recv;
++    hci_running = true;
++
++    hci_thread_id = create_thread(hci_rx_thread, hci_thread_stack,
++        sizeof(hci_thread_stack), 0, "bt_hci" IF_PRIO(, PRIORITY_SYSTEM));
++
++    /* Phase 1 smoke test: send HCI_Reset and log the response */
++    static const uint8_t reset_cmd[] = { 0x01, 0x03, 0x0c, 0x00 };
++    bt_hci_send(reset_cmd, sizeof(reset_cmd));
++
++    return true;
++}
++
++void bt_hci_send(const uint8_t *data, size_t len)
++{
++    if (hci_fd < 0)
++        return;
++    size_t sent = 0;
++    while (sent < len) {
++        ssize_t w = write(hci_fd, data + sent, len - sent);
++        if (w < 0) {
++            if (errno == EINTR)
++                continue;
++            fprintf(stderr, "hci-aigo: write error: %s\n", strerror(errno));
++            return;
++        }
++        sent += w;
++    }
++    tcdrain(hci_fd);
++}
++
++void bt_hci_close(void)
++{
++    hci_running = false;
++    if (hci_thread_id) {
++        thread_wait(hci_thread_id);
++        hci_thread_id = 0;
++    }
++    if (hci_fd >= 0) {
++        close(hci_fd);
++        hci_fd = -1;
++    }
++    hci_recv_cb = NULL;
++}
 diff --git a/firmware/target/hosted/button-devinput.c b/firmware/target/hosted/button-devinput.c
-index 1c5e2ab..4f691ee 100644
+index 1c5e2abe..4f691ee3 100644
 --- a/firmware/target/hosted/button-devinput.c
 +++ b/firmware/target/hosted/button-devinput.c
 @@ -28,18 +28,20 @@
@@ -2472,7 +2783,7 @@ index 1c5e2ab..4f691ee 100644
          }
      }
 diff --git a/firmware/target/hosted/button-devinput.h b/firmware/target/hosted/button-devinput.h
-index 20c76ca..6bccc3b 100644
+index 20c76cab..6bccc3bf 100644
 --- a/firmware/target/hosted/button-devinput.h
 +++ b/firmware/target/hosted/button-devinput.h
 @@ -24,5 +24,6 @@
@@ -2483,7 +2794,7 @@ index 20c76ca..6bccc3b 100644
  
  #endif
 diff --git a/firmware/target/hosted/pcm-alsa.c b/firmware/target/hosted/pcm-alsa.c
-index 10b379b..a6af98b 100644
+index 10b379b0..a6af98bd 100644
 --- a/firmware/target/hosted/pcm-alsa.c
 +++ b/firmware/target/hosted/pcm-alsa.c
 @@ -35,6 +35,8 @@
@@ -3411,7 +3722,7 @@ index 10b379b..a6af98b 100644
  void pcm_rec_lock(void)
  {
 diff --git a/firmware/target/hosted/pcm-alsa.h b/firmware/target/hosted/pcm-alsa.h
-index 3fa6ffe..a16a0e9 100644
+index 3fa6ffe9..a16a0e97 100644
 --- a/firmware/target/hosted/pcm-alsa.h
 +++ b/firmware/target/hosted/pcm-alsa.h
 @@ -32,6 +32,19 @@ void pcm_set_mixer_volume(int vol_db_l, int vol_db_r);
