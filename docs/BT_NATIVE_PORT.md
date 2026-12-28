@@ -115,7 +115,27 @@ This validates the shared menu, settings, stack init, and HCI framing without ha
 - Headless smoke run: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 6 ./rockboxui` starts Rockbox, initializes audio/video, and exits cleanly (missing theme bitmaps in the empty simdisk are harmless). No BT-stack crash with the stub controller.
 - Not yet tested: `--bluetooth=hci0` host passthrough (needs a real host controller + `CAP_NET_ADMIN`), and `--bluetooth=<socket>` virtual controller. These exercise real HCI framing and are the next sim step if a virtual BT controller (e.g. `btvirt` from BlueZ) is available.
 
-## 7. Commits
+## 6. Deep check (this session)
 
-- `native-bt-port`: `3fb1e6b4` aigoerosq native BT enablement (HCI driver + config + SOURCES).
-- `master`: legacy BlueZ/ALSA patch (fallback), commits `30f6a67c`, `c4b115b3`, `a4fd30ea`, outer `5b01730`, `6aae15f`, `9f03cef`.
+- **Framing**: H4 event (`0x04`, len at `buf[2]`) and ACL (`0x02`, len at `buf[3..4]`) assembly verified correct; overflow/desync guard present.
+- **Interface**: `bt_hci.h` matches the Zephyr glue (`rockbox_side.c`: `driver_open` → `bt_hci_open`, `driver_send` → `bt_hci_send`, `driver_close` → `bt_hci_close`).
+- **Baud**: `B3000000` is defined in the MIPS toolchain (`0010015`), so 3 MHz termios applies.
+- **Fork-free detach**: `system("killall …")` (which could deadlock in a multithreaded process) replaced with `/proc/<pid>/comm` scan + `kill()`.
+- **Logging**: `/mnt/sd_0/.rockbox/bt_native.log` (fallbacks `/.rockbox/`, `/tmp`), `fsync`+`sync` per line, mutex-protected; records detach PIDs, open errors, and hex of every HCI TX/RX packet.
+- **Build**: clean (no warnings); links `zephyr_bt_enable`, `bt_hal_start`, `bt_pcm_sink`, `bt_hci_open`.
+- **Simulator**: `rockboxui` built with the series (target 239, `--type=s`); headless smoke run starts and exits cleanly with the stub controller. Real HCI framing via `--bluetooth=hci0`/`--bluetooth=<socket>` needs a host controller / virtual controller (not available here).
+
+## 7. On-device runbook (final)
+
+1. **Safety:** BT is `off` in `.rockbox/config.cfg` (backed up) — the device boots normally, no auto-start.
+2. **Binary on SD:** `.rockbox/rockbox.erosq` MD5 `52419469cbb7f2acd655efc742908a67` (native-bt-port `b530a29f`).
+3. Eject SD, boot, go to **Settings → Bluetooth → On**. Wait ~15 s.
+4. Pair/connect a headset, play music.
+5. Power off, reinsert SD, send back `.rockbox/bt_native.log`.
+6. If it boot-loops: restore `backup_rockbox/rockbox.erosq.old-20261228-080358` and set `bluetooth: off` in `config.cfg`.
+
+## 8. Commits
+
+- `native-bt-port`: `b530a29f` fork-free detach + robust logging; `38ea3452` detach at open; `be095a11` RX wake on close; `3fb1e6b4` enable native stack.
+- `master`: legacy BlueZ/ALSA fallback (`30f6a67c`, `c4b115b3`, `a4fd30ea`).
+- outer repo: `6a8dd1b` (docs + init script), `9f03cef` (init script).
