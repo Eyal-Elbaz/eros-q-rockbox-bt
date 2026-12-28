@@ -139,3 +139,43 @@ This validates the shared menu, settings, stack init, and HCI framing without ha
 - `native-bt-port`: `b530a29f` fork-free detach + robust logging; `38ea3452` detach at open; `be095a11` RX wake on close; `3fb1e6b4` enable native stack.
 - `master`: legacy BlueZ/ALSA fallback (`30f6a67c`, `c4b115b3`, `a4fd30ea`).
 - outer repo: `6a8dd1b` (docs + init script), `9f03cef` (init script).
+
+## 9. Deep test results (this session)
+
+### Stack-size root cause confirmed
+
+The sigaltstack context-switching used by hosted (sigaltstack) builds needs
+more stack than the 2 KB (`0x800`) configured for native (assembly-thread)
+targets. With 2 KB the workqueue thread's `make_context()` segfaulted during
+init, preventing BT from ever starting (and producing no `bt_native.log`).
+
+Increasing `CONFIG_BT_TX_PROCESSOR_STACK_SIZE` to `0x2000` (8 KB, matching
+`glue_stack`) fixed the segfault. Verified on the agptekrocker native
+simulator: BT now connects to a virtual controller (SOCK_SEQPACKET) and
+reaches `bt_enable` (fails only because the stub controller is non-LE
+capable — `zbt E Non-LE capable controller detected`).
+
+### Current deployed binary
+
+- `.rockbox/rockbox.erosq` MD5 `02d308fd0a488fcc775794e67903f4b0`
+  (native-bt-port `f6a239e6`): stack fix + fork-free detach + raw-socket
+  HCI transport + persistent file logging + 500 ms workqueue timeout +
+  deferred auto-enable.
+- Config: `bluetooth: off` (safe boot).
+- Old BlueZ/ALSA build preserved on `master` (`rb-build/rockbox.erosq`).
+
+### On-device test instructions (final)
+
+1. Eject SD, boot — should start normally (BT off).
+2. **Settings → Bluetooth → On** — wait ~15 s. With the stack-size fix,
+   `bt_hci_open` should now be reached and the controller initialized.
+3. Pair/connect a headset, play music.
+4. Power off, reinsert SD, send `.rockbox/bt_native.log`.
+
+The log now records the full HCI trail (detach → raw-socket/UART open →
+TX/RX packets) and the transport used.
+
+### Rollback
+
+Restore `backup_rockbox/rockbox.erosq.old-20261228-080358` and set
+`bluetooth: off` in `config.cfg`.
