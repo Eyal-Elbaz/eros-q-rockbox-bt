@@ -267,3 +267,16 @@ does the sysfs write (values coalesce; the fade is preserved). Falls back to
 a synchronous write if `pthread_create` fails. `bl_power` stays synchronous.
 
 Binary: MD5 `e265012cbaee4cfa2a686d6327ba7ed5`.
+
+### Screen on/off stall, second attempt (async brightness)
+
+The async brightness worker (`d1867b59`) did run (perf showed writes 6-80 ms
+on the pthread), yet audio still stalled at fade time. The perf
+instrumentation itself was calling `bt_diag_log()` (fopen/fprintf/fclose on
+the SD card) from the worker thread every fade step, contending with the
+main thread's bt_native.log writes on the same filesystem.
+
+Commit `e380afd7` removes the perf instrumentation (`lcd-linuxfb.c` back to
+original, `backlight-unix.c` plain) and keeps only the async brightness
+write (`HAVE_ASYNC_BACKLIGHT_BRIGHTNESS` in aigoerosq.h). Binary MD5
+`429b337f55cc7537a7256e45e833daa0`.
