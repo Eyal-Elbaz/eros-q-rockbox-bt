@@ -227,3 +227,19 @@ work_thread instrumentation), per-line `fsync()` from `bt_logf` (kept
   (native-bt-port `HEAD` after the logging fix).
 - Config: `bluetooth: off` (safe boot).
 - Old BlueZ/ALSA build preserved on `master` (`rb-build/rockbox.erosq`).
+
+### Screen on/off audio stall (investigating)
+
+With the logging fixed, A2DP plays continuously (bitpool holds 53; commit
+`25adfe72`). Toggling the screen on/off still causes ~1 s audio glitches.
+
+The HCI log shows the **host** stalling (e.g. 253 ms between a
+Number-of-Completed-Packets event and the next TX; clusters of 200-800 ms
+gaps), so the cooperative scheduler is blocked, not the link. Suspect:
+a blocking syscall in the screen path on this port — `lcd_enable()`
+(`ioctl FB_BLANK_UNBLANK / FB_BLANK_POWERDOWN`, memset+redraw) and
+`backlight_hw_on/off()` (sysfs writes to `/sys/class/graphics/fb0/blank`
+and the brightness file).
+
+Instrumented (`f40adac3`): `lcd-linuxfb.c` and `backlight-unix.c` now log
+`perf: ... took N us` to `zephyr_debug.log` around those calls.
