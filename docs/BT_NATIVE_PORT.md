@@ -243,3 +243,27 @@ and the brightness file).
 
 Instrumented (`f40adac3`): `lcd-linuxfb.c` and `backlight-unix.c` now log
 `perf: ... took N us` to `zephyr_debug.log` around those calls.
+
+### Screen on/off audio stall — root cause and fix
+
+Measured with `f40adac3` instrumentation (`zephyr_debug.log`):
+
+| call | time |
+|---|---|
+| `FB_BLANK_UNBLANK` / `FB_BLANK_POWERDOWN` | 17-37 us |
+| `lcd_off` memset+redraw | 10-15 ms |
+| `sysfs bl_power <- 0/1` | 0.1-3 ms |
+| `sysfs brightness <- N` (pwm-backlight) | **2-50 ms**, ~50 times per fade |
+
+The HiBy Linux backlight driver's sysfs brightness store is slow. Rockbox's
+software fading (`CONFIG_BACKLIGHT_FADING = BACKLIGHT_FADING_SW_SETTING`,
+`BRIGHTNESS_STEP 5`, `FADE_DELAY 20 ms`) writes ~50 brightness steps on
+every screen on/off; each blocks the cooperative scheduler for 2-50 ms,
+stalling audio for ~2 s.
+
+Fix (`d1867b59`): `HAVE_ASYNC_BACKLIGHT_BRIGHTNESS` (aigoerosq.h) makes
+`backlight_hw_brightness()` hand the latest value to a detached pthread that
+does the sysfs write (values coalesce; the fade is preserved). Falls back to
+a synchronous write if `pthread_create` fails. `bl_power` stays synchronous.
+
+Binary: MD5 `e265012cbaee4cfa2a686d6327ba7ed5`.
