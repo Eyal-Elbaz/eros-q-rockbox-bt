@@ -179,3 +179,51 @@ TX/RX packets) and the transport used.
 
 Restore `backup_rockbox/rockbox.erosq.old-20261228-080358` and set
 `bluetooth: off` in `config.cfg`.
+
+## Native stack reaches A2DP audio: HCISETRAW + logging fix
+
+### Kernel raw-mode passthrough (`HCISETRAW`)
+
+Linux 3.10 has no `HCI_CHANNEL_USER`, so a raw HCI socket on hci0 leaves the
+kernel HCI core processing the same connection: it answered L2CAP on its own
+and its extra ACL packets corrupted Zephyr's Number-of-Completed-Packets
+accounting (`hci_core.c:837` assert). The kernel-3.10 equivalent of USER
+channel is `ioctl(HCISETRAW, 1)` (verified in `net/bluetooth/hci_sock.c`):
+
+- `hci_rx_work` still copies every event/ACL to raw sockets (promisc) and
+  then drops them without processing when `HCI_RAW` is set;
+- `hci_sock_sendmsg` queues our commands/ACL on `hdev->raw_q` straight to
+  `hci_send_frame` → hciattach UART.
+
+So hciattach stays alive (working UART/baud/PSR untouched) and acts like the
+simulator's `hci-sim.c` passthrough. Direct-UART attempts returned no
+response even after `TIOCSETD(N_TTY)` (writes then returned 4), so the raw
+socket in raw mode is the working transport.
+
+### Why the audio stuttered (bitpool collapsing to 14)
+
+Log analysis of a successful connection showed the SBC encoder produced
+audio at ~real time (RTP timestamps advanced ~0.95x wall clock), but only
+~13 media packets/s reached the controller (needed ~69/s at 44.1 kHz, 5
+frames/packet). ~75% of packets were dropped by `bt_hal_packet_send`
+(`a2d_q_drops`) and the dynamic bitpool stepped 53 → 41 → 29 → 17 → 14
+(floor = ~115 kbps) because `media_queued` backed up.
+
+Root cause: diagnostic logging in the streaming hot path.
+- `bt_diag_log()` (lib/zephyr-bt/port/kernel.c) opened/appended/closed the
+  file and called `sync()` on **every call**, and was called for every Zephyr
+  work item (`work_thread` wake/run/done).
+- `bt_logf()` (hci-aigoerosq.c) did `fsync()` on **every HCI log line**
+  (2+ lines per ACL packet).
+
+On the SD card each `sync()`/`fsync()` blocks the cooperative scheduler for
+tens of ms. Removed: per-call `sync()` from `bt_diag_log` (and the hot-path
+work_thread instrumentation), per-line `fsync()` from `bt_logf` (kept
+`fflush`). `fsync`/`sync` remain only on log open/close.
+
+### Current deployed binary
+
+- `.rockbox/rockbox.erosq` MD5 `70b72959c9c536b45095104369777b0b`
+  (native-bt-port `HEAD` after the logging fix).
+- Config: `bluetooth: off` (safe boot).
+- Old BlueZ/ALSA build preserved on `master` (`rb-build/rockbox.erosq`).
