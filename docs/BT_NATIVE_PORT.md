@@ -287,3 +287,14 @@ The fade is kept (disabling it is only a last resort, not the fix). Next
 build (`HEAD` after e380afd7) logs `pthread_create` result once at the first
 brightness write, so we can confirm the worker thread exists when screen
 toggles are tested. Binary MD5 `d1bf02fdf5849c521a57242c7f0caf4b`.
+
+### SD card dirty bit: playlist control file error
+
+"Error accessing playlist control file" / can't play music / no logs: the FAT
+dirty bit was set. A host-side (udisks) vfat mount sets the dirty bit; if
+the card is pulled while mounted, the device kernel mounts the volume
+read-only and every write fails (`.playlist_control` O_CREAT/O_TRUNC, log
+files, settings).
+
+Fix: `fsck.vfat -a /dev/mmcblk0p1` before mounting, and always cleanly
+unmount after deploying (`udisksctl unmount` / `deploy_and_fix.sh` does it).
