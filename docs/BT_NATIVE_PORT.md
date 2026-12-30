@@ -298,3 +298,13 @@ files, settings).
 
 Fix: `fsck.vfat -a /dev/mmcblk0p1` before mounting, and always cleanly
 unmount after deploying (`udisksctl unmount` / `deploy_and_fix.sh` does it).
+
+### Screen stall: TX timing instrumentation
+
+Proof the async writer exists: `backlight: async brightness writer
+pthread_create -> 0 (ok)`, yet two screen-toggle windows (32.5 s, 50.5 s)
+still show main-thread stalls (T->TX-done 15-57 ms, bitpool 53 -> 14).
+
+Now the TX path measures and logs the duration of the log write vs the
+socket write: `TX done (N/N) log=<us> w=<us>`. Binary MD5
+`1bf5f6633865a67099053d285d9b06aa`.
