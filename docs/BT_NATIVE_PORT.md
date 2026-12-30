@@ -308,3 +308,15 @@ still show main-thread stalls (T->TX-done 15-57 ms, bitpool 53 -> 14).
 Now the TX path measures and logs the duration of the log write vs the
 socket write: `TX done (N/N) log=<us> w=<us>`. Binary MD5
 `1bf5f6633865a67099053d285d9b06aa`.
+
+### Screen stall: the HCI socket write() blocks, not the logging
+
+Instrumentation result: during a fade the log write stays ~120-180 us but the
+HCI raw-socket write blocks 14-46 ms (normal ~270 us); then the bitpool
+collapses (53 -> 14 at 136.9-139.5) and recovers over ~20 s. The kernel's
+related clear log shows the controller still completes packets (slowly).
+
+`write()` on the HCI socket can sleep in `sock_alloc_send_skb` waiting for
+`sk_wmem` space (`sk_sndbuf - sk_wmem_alloc`), so next build logs SO_SNDBUF
+at open and TIOCOUTQ per TX (`q=...`). Binary MD5
+`3a443d7e066df68aa73d39af3613817e`.
