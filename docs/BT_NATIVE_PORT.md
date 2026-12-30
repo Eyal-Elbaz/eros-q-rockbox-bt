@@ -320,3 +320,11 @@ related clear log shows the controller still completes packets (slowly).
 `sk_wmem` space (`sk_sndbuf - sk_wmem_alloc`), so next build logs SO_SNDBUF
 at open and TIOCOUTQ per TX (`q=...`). Binary MD5
 `3a443d7e066df68aa73d39af3613817e`.
+
+### Published artifacts
+
+- Branch `native-bt-port` in the local rockbox-src checkout, exported here as
+  `native_bt_port.patch` (diff vs gerrit series tip `ch8932`), 10 files,
+  +899/-10.
+- GitHub issue opened for the remaining screen on/off stall (backlight fade ->
+  scheduler starvation).

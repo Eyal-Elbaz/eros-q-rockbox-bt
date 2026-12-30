@@ -1,0 +1,1134 @@
+diff --git a/apps/bluetooth/bt_core.c b/apps/bluetooth/bt_core.c
+index 458e57df..a2d939e5 100644
+--- a/apps/bluetooth/bt_core.c
++++ b/apps/bluetooth/bt_core.c
+@@ -442,8 +442,23 @@ bool bt_enable(void)
+     return true;
+ }
+ 
++static bool bt_boot_done;
++
++/* Called once init() has finished, before root_menu() */
++void bluetooth_boot_apply(void)
++{
++    bt_boot_done = true;
++}
++
+ void bt_set_enabled(bool on)
+ {
++    /* Never start BT during init()/settings_load(): Rockbox's settings
++     * loader calls bool option_callbacks even when the value did not change
++     * (F_CB_ON_SELECT_ONLY is only honored in the menu). Allow only manual
++     * enabling after boot so a saved setting cannot cause a boot loop. */
++    if (!bt_boot_done)
++        return;
++
+     if (!on)
+     {
+         bt_disable();
+diff --git a/apps/main.c b/apps/main.c
+index a414c263..ac28fd12 100644
+--- a/apps/main.c
++++ b/apps/main.c
+@@ -48,6 +48,7 @@
+ #include "settings.h"
+ #ifdef HAVE_BLUETOOTH
+ #include "bluetooth/bt.h"
++#include "bt_heap.h"
+ #endif
+ #include "backlight.h"
+ #include "status.h"
+@@ -243,12 +244,19 @@ int main(void)
+ #endif /* #ifdef AUTOROCK */
+ 
+ #ifdef HAVE_BLUETOOTH
+-    if (global_settings.bluetooth)
+-        bt_set_enabled(true);
++    extern void bluetooth_boot_apply(void);
++    /* Deferred (diagnostic): skip auto-enable during init. Thread creation
++     * in the native BT stacks has been observed to deadlock on sigaltstack
++     * hosted builds when run this early. Enable manually from the menu. */
++    /* if (global_settings.bluetooth)
++        bt_set_enabled(true); */
+ #endif
+ 
+     global_status.last_volume_change = 0;
+     validate_start_directory_init();
++#ifdef HAVE_BLUETOOTH
++    bluetooth_boot_apply();   /* allow manual BT enabling from now on */
++#endif
+     /* no calls INIT_ATTR functions after this point anymore!
+      * see definition of INIT_ATTR in config.h */
+     CHART(">root_menu");
+@@ -374,6 +382,9 @@ static void init(void)
+     system_init();
+     core_allocator_init();
+     kernel_init();
++#ifdef HAVE_BLUETOOTH
++    bt_heap_init();
++#endif
+ #ifdef HOSTED_USES_STORAGEAPI
+     filesystem_init(); /* Rockbox's own file stack, as on native targets */
+ #endif
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index ad35df38..6ee284e3 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -249,6 +249,9 @@ target/hosted/aigo/power-erosq.c
+ target/hosted/aigo/powermgmt-erosq.c
+ #if !defined(BOOTLOADER)
+ target/hosted/aigo/erosqlinux_codec.c
++#if defined(HAVE_BLUETOOTH)
++target/hosted/aigo/hci-aigoerosq.c
++#endif
+ #endif
+ #endif
+ 
+diff --git a/firmware/export/config/aigoerosq.h b/firmware/export/config/aigoerosq.h
+index 1dab7761..bea89142 100644
+--- a/firmware/export/config/aigoerosq.h
++++ b/firmware/export/config/aigoerosq.h
+@@ -39,6 +39,15 @@
+ #define HAVE_EROSQ_LINUX_CODEC
+ #define HAVE_ALSA_32BIT
+ 
++/* Bluetooth (native stack via HCI passthrough, BlueZ detached) */
++#define HAVE_BLUETOOTH
++#define HAVE_MULTIMEDIA_KEYS
++
++/* Hosted builds run more threads than native (ALSA poll, USB monitor, etc.).
++ * The Zephyr stack alone adds BT_EXTRA_THREADS (6); give the port headroom so
++ * create_thread() does not silently return 0 and leave workqueues idle. */
++#define TARGET_EXTRA_THREADS 8
++
+ /* We don't have hardware controls */
+ #define HAVE_SW_TONE_CONTROLS
+ 
+@@ -65,3 +74,8 @@
+ 
+ /* Generic HiBy stuff */
+ #include "hibylinux.h"
++
++/* The pwm-backlight sysfs brightness write takes 2-50 ms on this device.
++ * Software backlight fading does ~50 of them; on Rockbox's cooperative
++ * scheduler that stalls audio for ~2 s. Do the writes on an OS thread. */
++#define HAVE_ASYNC_BACKLIGHT_BRIGHTNESS
+diff --git a/firmware/target/hosted/aigo/hci-aigoerosq.c b/firmware/target/hosted/aigo/hci-aigoerosq.c
+new file mode 100644
+index 00000000..9df5e810
+--- /dev/null
++++ b/firmware/target/hosted/aigo/hci-aigoerosq.c
+@@ -0,0 +1,713 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Hosted (HiBy Linux) HCI driver for the AIGO EROS Q (CSR8811).
++ *
++ * Two transports, tried in order:
++ *   1. Raw HCI socket on hci0 (HCI_CHANNEL_RAW) -- keeps hciattach/PSR
++ *      intact, no controller reset; preferred. Requires kernel HCI raw
++ *      support (available since 2.6.x).
++ *   2. UART H4 on /dev/ttyS0 @ 3 MHz -- direct controller access; needs
++ *      BlueZ + hciattach detached (controller may reset on detach).
++ *
++ * The first transport that opens successfully is used. Both are logged.
++ ****************************************************************************/
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <termios.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "bt_hci.h"
++#include "kernel.h"
++#include "panic.h"
++#include "thread.h"
++
++/* --- Kernel HCI ABI constants (avoid BlueZ dev headers) --- */
++#ifndef AF_BLUETOOTH
++#define AF_BLUETOOTH 31
++#endif
++#ifndef BTPROTO_HCI
++#define BTPROTO_HCI 1
++#endif
++#ifndef HCI_CHANNEL_RAW
++#define HCI_CHANNEL_RAW 0
++#endif
++#ifndef TIOCOUTQ
++#define TIOCOUTQ 0x5411
++#endif
++
++struct sockaddr_hci_local {
++    sa_family_t hci_family;
++    uint16_t hci_dev;
++    uint16_t hci_channel;
++};
++
++/* Kernel's struct hci_filter (32-bit: unsigned long == uint32_t). */
++struct hci_filter_local {
++    uint32_t type_mask;
++    uint32_t event_mask[2];
++    uint16_t opcode;
++};
++
++/* --- file logging --- */
++#define BT_LOG_PATH_REL  "/.rockbox/bt_native.log"
++#define BT_LOG_PATH_ABS  "/mnt/sd_0/.rockbox/bt_native.log"
++#define BT_LOG_FALLBACK  "/tmp/bt_native.log"
++
++static FILE *bt_log_fp = NULL;
++static const char *bt_log_path_used = NULL;
++static pthread_mutex_t bt_log_mtx = PTHREAD_MUTEX_INITIALIZER;
++
++static void bt_log_open(void)
++{
++    pthread_mutex_lock(&bt_log_mtx);
++    if (bt_log_fp) { pthread_mutex_unlock(&bt_log_mtx); return; }
++
++    const char *paths[] = { BT_LOG_PATH_REL, BT_LOG_PATH_ABS, BT_LOG_FALLBACK, NULL };
++    for (int i = 0; paths[i] && !bt_log_fp; i++) {
++        bt_log_fp = fopen(paths[i], "a");
++        if (bt_log_fp)
++            bt_log_path_used = paths[i];
++    }
++
++    if (bt_log_fp) {
++        setvbuf(bt_log_fp, NULL, _IOLBF, 0);
++        fprintf(bt_log_fp, "\n===== bt_native log opened (path=%s) =====\n",
++                bt_log_path_used ? bt_log_path_used : "?");
++        fflush(bt_log_fp);
++        fsync(fileno(bt_log_fp));
++        sync();
++    }
++    pthread_mutex_unlock(&bt_log_mtx);
++}
++
++static void bt_log_close(void)
++{
++    pthread_mutex_lock(&bt_log_mtx);
++    if (bt_log_fp) {
++        fprintf(bt_log_fp, "===== bt_native log closed =====\n");
++        fflush(bt_log_fp);
++        fsync(fileno(bt_log_fp));
++        fclose(bt_log_fp);
++        bt_log_fp = NULL;
++    }
++    pthread_mutex_unlock(&bt_log_mtx);
++}
++
++static long long bt_now_us(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (long long)ts.tv_sec * 1000000ll + ts.tv_nsec / 1000;
++}
++
++/* Duration of the last bt_logf() body (fprintf+fflush), for diagnostics */
++static long long bt_log_dur_us;
++
++static void bt_logf(const char *fmt, ...)
++{
++    if (!bt_log_fp) return;
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    long long t0 = bt_now_us();
++    pthread_mutex_lock(&bt_log_mtx);
++    if (bt_log_fp) {
++        fprintf(bt_log_fp, "[%5ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
++        va_list ap;
++        va_start(ap, fmt);
++        vfprintf(bt_log_fp, fmt, ap);
++        va_end(ap);
++        fputc('\n', bt_log_fp);
++        /* No fsync per line: in the streaming hot path it blocks the
++         * cooperative scheduler and starves the audio pipeline. */
++        fflush(bt_log_fp);
++    }
++    pthread_mutex_unlock(&bt_log_mtx);
++    bt_log_dur_us = bt_now_us() - t0;
++}
++
++static void bt_log_pkt(char dir, const uint8_t *data, size_t len)
++{
++    if (!data || len == 0) return;
++    char hex[3 * 33 + 1];
++    size_t n = len < 32 ? len : 32;
++    size_t off = 0;
++    for (size_t i = 0; i < n; i++)
++        off += snprintf(hex + off, sizeof(hex) - off, "%02x ", data[i]);
++    const char *t = "???";
++    switch (data[0]) {
++        case 0x01: t = "CMD"; break;
++        case 0x02: t = "ACL"; break;
++        case 0x03: t = "SCO"; break;
++        case 0x04: t = "EVT"; break;
++    }
++    bt_logf("%c %s len=%zu: %s%s", dir, t, len, hex, len > 32 ? "..." : "");
++}
++
++/* --- fork-free killall --- */
++static void hci_killall(const char *comm)
++{
++    DIR *d = opendir("/proc");
++    if (!d) {
++        bt_logf("killall(%s): opendir /proc failed: %s", comm, strerror(errno));
++        return;
++    }
++
++    size_t clen = strlen(comm);
++    int killed = 0;
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        if (e->d_name[0] < '0' || e->d_name[0] > '9')
++            continue;
++
++        char path[300];
++        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
++        FILE *f = fopen(path, "r");
++        if (!f)
++            continue;
++
++        char name[64] = {0};
++        int match = 0;
++        if (fgets(name, sizeof(name), f)) {
++            name[strcspn(name, "\n")] = '\0';
++            if (strncmp(name, comm, clen) == 0)
++                match = 1;
++        }
++        fclose(f);
++
++        /* comm may have been renamed; also match the full command line */
++        if (!match) {
++            snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
++            f = fopen(path, "r");
++            if (f) {
++                char cmd[256] = {0};
++                size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
++                cmd[n] = '\0';
++                for (size_t i = 0; i < n; i++)
++                    if (cmd[i] == '\0') cmd[i] = ' ';
++                if (strstr(cmd, comm))
++                    match = 1;
++                fclose(f);
++            }
++        }
++
++        if (match) {
++            pid_t pid = (pid_t)atoi(e->d_name);
++            bt_logf("killall: SIGKILL %s pid=%d", name[0] ? name : comm, (int)pid);
++            kill(pid, SIGKILL);
++            killed++;
++        }
++    }
++    closedir(d);
++    bt_logf("killall(%s): killed %d", comm, killed);
++}
++
++/* Log the process list once per session for diagnosis */
++static void hci_log_procs(void)
++{
++    DIR *d = opendir("/proc");
++    if (!d) return;
++    char line[512];
++    size_t off = 0;
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        if (e->d_name[0] < '0' || e->d_name[0] > '9')
++            continue;
++        char path[300];
++        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
++        FILE *f = fopen(path, "r");
++        if (!f) continue;
++        char name[32] = {0};
++        if (fgets(name, sizeof(name), f)) {
++            name[strcspn(name, "\n")] = '\0';
++            if (off + strlen(name) + 8 < sizeof(line))
++                off += snprintf(line + off, sizeof(line) - off, "%s, ", name);
++        }
++        fclose(f);
++    }
++    closedir(d);
++    bt_logf("procs: %s", line);
++}
++
++/* --- BlueZ detach: stop userspace only; keep hciattach for raw socket --- */
++static void hci_detach_bluez_userspace(void)
++{
++    bt_logf("detach: stopping BlueZ userspace...");
++    hci_log_procs();
++    hci_killall("bluetoothd");
++    hci_killall("bt-media");
++    hci_killall("bt-monitor");
++    hci_killall("bt-agent");
++    sleep(HZ / 3);   /* Rockbox yield, not blocking usleep */
++    bt_logf("detach: done");
++}
++
++/* --- Transport 1: raw HCI socket on hci0 in raw mode --- */
++#define HCI_DEV_INDEX 0
++
++#ifndef HCIDEVUP
++#define HCIDEVUP _IOW('H', 201, int)
++#endif
++#ifndef HCISETRAW
++#define HCISETRAW _IOW('H', 220, int)
++#endif
++
++/* Kernel 3.10 has no HCI_CHANNEL_USER. HCISETRAW is the equivalent: the
++ * kernel copies events/ACL to raw sockets but drops them instead of
++ * processing them (hci_rx_work), and sends our frames without managing
++ * the connection itself -- like the simulator's HCI passthrough. */
++static int hci_open_raw_socket(void)
++{
++    int s = socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
++    if (s < 0) {
++        bt_logf("raw: socket() failed: %s (errno %d)", strerror(errno), errno);
++        return -1;
++    }
++    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
++
++    /* Bring hci0 up (dev id by value on this kernel). */
++    int dev = HCI_DEV_INDEX;
++    int r = ioctl(s, HCIDEVUP, dev);
++    bt_logf("raw: ioctl HCIDEVUP(dev=%d) -> %d (errno %d)", dev, r, errno);
++    if (r < 0) {
++        r = ioctl(s, HCIDEVUP, &dev);
++        bt_logf("raw: ioctl HCIDEVUP(dev=%d,&) -> %d (errno %d)", dev, r, errno);
++    }
++
++    struct sockaddr_hci_local addr = {
++        .hci_family = AF_BLUETOOTH,
++        .hci_dev = HCI_DEV_INDEX,
++        .hci_channel = HCI_CHANNEL_RAW,
++    };
++    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        bt_logf("raw: bind hci%d (RAW) failed: %s (errno %d)", HCI_DEV_INDEX, strerror(errno), errno);
++        close(s);
++        return -1;
++    }
++
++    /* HCI_FILTER: without it a raw socket receives nothing. */
++    struct hci_filter_local flt;
++    memset(&flt, 0, sizeof(flt));
++    flt.type_mask = 0xff;
++    memset(flt.event_mask, 0xff, sizeof(flt.event_mask));
++    flt.opcode = 0;
++    int fr = setsockopt(s, 0 /*SOL_HCI*/, 2 /*HCI_FILTER*/, &flt, sizeof(flt));
++    bt_logf("raw: setsockopt HCI_FILTER -> %d (errno %d)", fr, errno);
++
++    /* The heart of the passthrough: keep the kernel's HCI core out of the
++     * connection (it would otherwise answer/acl on its own). */
++    int raw = 1;
++    int rr = ioctl(s, HCISETRAW, raw);
++    bt_logf("raw: ioctl HCISETRAW(1) -> %d (errno %d)", rr, errno);
++    if (rr < 0) {
++        close(s);
++        return -1;
++    }
++
++    int sndbuf = 0;
++    socklen_t sl = sizeof(sndbuf);
++    if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, &sl) == 0)
++        bt_logf("raw: SO_SNDBUF=%d", sndbuf);
++
++    bt_logf("raw: bound to hci%d (RAW+rawmode), fd=%d", HCI_DEV_INDEX, s);
++    return s;
++}
++
++/* --- Transport 2: UART H4 on /dev/ttyS0 --- */
++#define HCI_DEV_UART "/dev/ttyS0"
++#define HCI_BAUD 3000000
++
++static speed_t baud_to_speed(int baud)
++{
++    switch (baud) {
++        case 9600:   return B9600;
++        case 19200:  return B19200;
++        case 38400:  return B38400;
++        case 57600:  return B57600;
++        case 115200: return B115200;
++        case 230400: return B230400;
++        case 460800: return B460800;
++        case 921600: return B921600;
++#ifdef B3000000
++        case 3000000: return B3000000;
++#endif
++        default:     return B0;
++    }
++}
++
++/* Try to get an HCI command-complete response for HCI_Reset (0x03) at the
++ * given baud. Sends reset, polls non-blocking for up to ~500ms. */
++static bool uart_reset_probe(int fd, int baud, int *got_byte)
++{
++    speed_t sp = baud_to_speed(baud);
++    struct termios tio;
++    memset(&tio, 0, sizeof(tio));
++    if (tcgetattr(fd, &tio) != 0) return false;
++    cfmakeraw(&tio);
++    tio.c_cflag |= CLOCAL | CREAD;
++    tio.c_cflag &= ~CRTSCTS;
++    tio.c_cc[VMIN] = 0;
++    tio.c_cc[VTIME] = 0;
++    if (sp == B0) { cfsetispeed(&tio, baud); cfsetospeed(&tio, baud); }
++    else { cfsetispeed(&tio, sp); cfsetospeed(&tio, sp); }
++    if (tcsetattr(fd, TCSANOW, &tio) != 0) return false;
++    tcflush(fd, TCIOFLUSH);
++
++    static const uint8_t reset_cmd[] = { 0x01, 0x03, 0x0c, 0x00 };
++    ssize_t w = write(fd, reset_cmd, sizeof(reset_cmd));
++    bt_logf("probe %d: write reset -> %zd", baud, w);
++    if (w < 0) return false;
++
++    /* Poll for up to ~1s */
++    int loops = 0;
++    int raw = 0;
++    while (loops++ < 100) {
++        uint8_t b;
++        ssize_t r = read(fd, &b, 1);
++        if (r > 0) {
++            raw++;
++            if (raw <= 16) bt_logf("probe %d: raw byte #%d = 0x%02x", baud, raw, b);
++            if (b == 0x04) { /* HCI event header */
++                /* read param_len + payload */
++                uint8_t hdr[2];
++                ssize_t r2 = read(fd, hdr, 2);
++                if (r2 >= 2) {
++                    int plen = hdr[1];
++                    uint8_t payload[256];
++                    ssize_t rd = 0;
++                    while (rd < plen) {
++                        ssize_t rr = read(fd, payload + rd, plen - rd);
++                        if (rr <= 0) { sleep(1); continue; }
++                        rd += rr;
++                    }
++                    bt_logf("probe %d: event 0x%02x param_len=%d", baud, hdr[0], plen);
++                    if (hdr[0] == 0x0e) { /* Command Complete */
++                        /* payload[0]=num_packets, payload[1..2]=opcode, payload[3]=status */
++                        if (plen >= 4) bt_logf("probe %d: CommandComplete opcode=0x%02x%02x status=%d",
++                                                baud, payload[2], payload[1], payload[3]);
++                        return true;
++                    }
++                }
++            }
++        } else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++            bt_logf("probe %d: read error %s", baud, strerror(errno));
++            return false;
++        }
++        sleep(HZ / 100 > 0 ? HZ / 100 : 1);
++    }
++    bt_logf("probe %d: no valid response (raw=%d loops=%d)", baud, raw, loops);
++    *got_byte = raw;
++    return false;
++}
++
++static int hci_open_uart(void)
++{
++    /* Detach BlueZ + hciattach so /dev/ttyS0 is free */
++    hci_detach_bluez_userspace();
++    hci_killall("hciattach");
++    sleep(HZ / 2);
++
++    int fd = open(HCI_DEV_UART, O_RDWR | O_NOCTTY | O_NONBLOCK);
++    if (fd < 0) {
++        bt_logf("uart: open %s failed: %s", HCI_DEV_UART, strerror(errno));
++        return -1;
++    }
++
++    /* If the kernel's N_HCI line discipline is still installed (hciattach
++     * still attached), tty writes/reads go to hci_uart and return 0. Force
++     * the line discipline back to N_TTY so we own the UART. */
++    int ldisc = 0; /* N_TTY */
++    int lr = ioctl(fd, TIOCSETD, &ldisc);
++    bt_logf("uart: TIOCSETD(N_TTY) -> %d (errno %d)", lr, errno);
++    sleep(HZ / 5);
++    tcflush(fd, TCIOFLUSH);
++
++    /* Try 3 MHz first (controller may have retained baud from stock init) */
++    int got = 0;
++    if (uart_reset_probe(fd, 3000000, &got)) {
++        bt_logf("uart: controller responds at 3 MHz");
++        return fd;
++    }
++
++    /* No response at 3 MHz: try 115200 and switch baud via Update_UART_Baud_Rate */
++    bt_logf("uart: no response at 3 MHz (raw=%d); trying 115200", got);
++    if (uart_reset_probe(fd, 115200, &got)) {
++        bt_logf("uart: controller responds at 115200; switching to 3 MHz");
++        /* Update_UART_Baud_Rate: explicit baud 3000000 (0x002dc6c0) */
++        static const uint8_t baud_cmd[] = { 0x01, 0x18, 0xfc, 0x06, 0x00, 0x00, 0xc0, 0xc6, 0x2d, 0x00 };
++        ssize_t w = write(fd, baud_cmd, sizeof(baud_cmd));
++        bt_logf("uart: baud switch write -> %zd", w);
++        /* wait for Command Complete */
++        sleep(HZ / 2);
++        /* drain any response */
++        uint8_t drain[256];
++        while (read(fd, drain, sizeof(drain)) > 0) { }
++        /* switch host UART to 3 MHz */
++        speed_t sp = baud_to_speed(3000000);
++        struct termios tio;
++        if (tcgetattr(fd, &tio) == 0) {
++            cfsetispeed(&tio, sp);
++            cfsetospeed(&tio, sp);
++            tcsetattr(fd, TCSANOW, &tio);
++        }
++        bt_logf("uart: switched host to 3 MHz");
++        /* verify */
++        if (uart_reset_probe(fd, 3000000, &got)) {
++            bt_logf("uart: verified 3 MHz communication");
++            return fd;
++        }
++        bt_logf("uart: 3 MHz verification failed (raw=%d)", got);
++    }
++
++    bt_logf("uart: no usable baud found");
++    close(fd);
++    return -1;
++}
++
++/* --- RX handling --- */
++
++#define HCI_RECV_BUF_SIZE 1026
++#define HCI_STACK_SIZE (DEFAULT_STACK_SIZE + HCI_RECV_BUF_SIZE)
++
++static int hci_fd = -1;
++static int hci_transport = 0; /* 0=raw socket (kernel passthrough), 1=uart */
++static bt_hci_recv_fn hci_recv_cb = NULL;
++static volatile bool hci_running = false;
++static long hci_thread_stack[HCI_STACK_SIZE / sizeof(long)];
++static unsigned int hci_thread_id = 0;
++
++static void hci_rx_thread(void)
++{
++    uint8_t buf[HCI_RECV_BUF_SIZE];
++    bt_logf("rx: thread started (%s)", hci_transport == 0 ? "raw-socket" : "uart");
++
++    /* Rockbox uses a cooperative scheduler: never block in a syscall.
++     * The descriptor is O_NONBLOCK; when idle, sleep() (Rockbox tick sleep)
++     * yields the CPU so other threads can run. */
++    if (hci_transport == 0) {
++        while (hci_running) {
++            ssize_t n = recv(hci_fd, buf, sizeof(buf), MSG_DONTWAIT);
++            if (n < 0) {
++                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
++                    sleep(HZ / 100 > 0 ? HZ / 100 : 1);
++                    continue;
++                }
++                bt_logf("rx: read error: %s (errno %d)", strerror(errno), errno);
++                break;
++            }
++            if (n == 0) { sleep(HZ / 100 > 0 ? HZ / 100 : 1); continue; }
++            bt_log_pkt('R', buf, (size_t)n);
++            if (hci_recv_cb)
++                hci_recv_cb(buf, (size_t)n);
++        }
++        bt_logf("rx: thread exiting");
++        hci_running = false;
++        thread_exit();
++    }
++
++    size_t pos = 0;
++    size_t expected = 0;
++    int raw_logged = 0;
++    int loop_idle = 0;
++    while (hci_running) {
++        uint8_t b;
++        ssize_t r = read(hci_fd, &b, 1);
++        if (r < 0) {
++            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
++                sleep(HZ / 100 > 0 ? HZ / 100 : 1);
++                /* Report if we never see any bytes at all (baud/link check) */
++                if (++loop_idle % 300 == 0) {
++                    bt_logf("rx: still no raw bytes (idle loops=%d, pos=%zu)", loop_idle, pos);
++                }
++                continue;
++            }
++            bt_logf("rx: read error: %s (errno %d)", strerror(errno), errno);
++            break;
++        }
++        if (r == 0) { sleep(HZ / 100 > 0 ? HZ / 100 : 1); continue; }
++        loop_idle = 0;
++        if (raw_logged < 32) {
++            raw_logged++;
++            if (raw_logged == 1 || raw_logged == 32)
++                bt_logf("rx: raw byte #%d = 0x%02x", raw_logged, b);
++        }
++
++        if (pos == 0) {
++            buf[pos++] = b;
++            continue;
++        }
++
++        buf[pos++] = b;
++
++        if (expected == 0 && pos >= 2) {
++            switch (buf[0]) {
++                case 0x02:
++                    if (pos >= 5) expected = 5 + (buf[3] | (buf[4] << 8));
++                    break;
++                case 0x04:
++                    if (pos >= 3) expected = 3 + buf[2];
++                    break;
++                default:
++                    pos = 0; expected = 0;
++                    break;
++            }
++        }
++
++        if (expected > 0 && pos >= expected) {
++            bt_log_pkt('R', buf, pos);
++            if (hci_recv_cb)
++                hci_recv_cb(buf, pos);
++            pos = 0;
++            expected = 0;
++        }
++
++        if (pos >= sizeof(buf)) {
++            bt_logf("rx: overflow guard reset (desync?)");
++            pos = 0;
++            expected = 0;
++        }
++    }
++
++    bt_logf("rx: thread exiting");
++    hci_running = false;
++    thread_exit();
++}
++
++/* --- bt_hci interface --- */
++
++bool bt_hci_open(bt_hci_recv_fn recv)
++{
++    bt_log_open();
++    bt_logf("=== bt_hci_open: stack requesting HCI transport ===");
++
++    /* Stop BlueZ userspace; keep hciattach (the kernel's HCI UART transport). */
++    hci_detach_bluez_userspace();
++
++    /* Transport 1: raw HCI socket in kernel raw mode (HCISETRAW). The kernel
++     * copies events/ACL to us and does not process them itself, so the
++     * hciattach transport stays up with no interference. */
++    int s = hci_open_raw_socket();
++    if (s >= 0) {
++        hci_fd = s;
++        hci_transport = 0;
++        hci_recv_cb = recv;
++        hci_running = true;
++        hci_thread_id = create_thread(hci_rx_thread, hci_thread_stack,
++            sizeof(hci_thread_stack), 0, "bt_hci" IF_PRIO(, PRIORITY_SYSTEM));
++        if (hci_thread_id)
++            bt_logf("bt_hci_open: using RAW socket (raw mode), thread=%u", hci_thread_id);
++        else
++            bt_logf("bt_hci_open: create_thread failed (no thread slot?)");
++        if (!hci_thread_id)
++            return false;
++        return true;
++    }
++
++    /* Transport 2: direct UART H4 fallback (detach kernel hciattach, own the
++     * UART, force N_TTY line discipline, probe/switch baud). */
++    bt_logf("raw socket failed; trying direct UART fallback");
++    s = hci_open_uart();
++    if (s >= 0) {
++        hci_fd = s;
++        hci_transport = 1;
++        hci_recv_cb = recv;
++        hci_running = true;
++        hci_thread_id = create_thread(hci_rx_thread, hci_thread_stack,
++            sizeof(hci_thread_stack), 0, "bt_hci" IF_PRIO(, PRIORITY_SYSTEM));
++        if (hci_thread_id)
++            bt_logf("bt_hci_open: using UART transport, thread=%u", hci_thread_id);
++        else
++            bt_logf("bt_hci_open: create_thread failed (no thread slot?)");
++        if (!hci_thread_id)
++            return false;
++        return true;
++    }
++
++    bt_logf("bt_hci_open: both transports failed");
++    bt_log_close();
++    return false;
++}
++
++void bt_hci_send(const uint8_t *data, size_t len)
++{
++    if (hci_fd < 0) {
++        bt_logf("TX dropped: fd<0 (%zu bytes)", len);
++        return;
++    }
++    bt_log_pkt('T', data, len);
++    long long tlog = bt_log_dur_us;
++    long long tw = bt_now_us();
++    size_t sent = 0;
++    int spins = 0;
++    /* Non-blocking write; never tcdrain (blocks the cooperative scheduler) */
++    while (sent < len) {
++        ssize_t w = write(hci_fd, data + sent, len - sent);
++        if (w < 0) {
++            if (errno == EINTR)
++                continue;
++            if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                if (++spins > 200)
++                    break;
++                sleep(1);   /* Rockbox tick yield, keeps scheduler running */
++                continue;
++            }
++            bt_logf("TX write error: %s (errno %d)", strerror(errno), errno);
++            return;
++        }
++        if (w == 0) {
++            /* No progress (e.g. wrong line discipline): don't spin forever */
++            if (++spins > 200) {
++                bt_logf("TX stalled (0 bytes written)");
++                return;
++            }
++            sleep(1);
++            continue;
++        }
++        sent += w;
++    }
++    long long wus = bt_now_us() - tw;
++    int q = -1;
++    (void)ioctl(hci_fd, TIOCOUTQ, &q);
++    bt_logf("TX done (%zu/%zu) log=%lldus w=%lldus q=%d", sent, len, tlog, wus, q);
++}
++
++void bt_hci_close(void)
++{
++    bt_logf("=== bt_hci_close ===");
++    hci_running = false;
++
++    if (hci_transport == 0 && hci_fd >= 0) {
++        /* Leave the kernel HCI core in normal (non-raw) mode */
++        int raw = 0;
++        ioctl(hci_fd, HCISETRAW, raw);
++        shutdown(hci_fd, SHUT_RDWR);
++    }
++
++    if (hci_thread_id) {
++        thread_wait(hci_thread_id);
++        hci_thread_id = 0;
++    }
++    if (hci_fd >= 0) {
++        close(hci_fd);
++        hci_fd = -1;
++    }
++    hci_recv_cb = NULL;
++    bt_log_close();
++}
+\ No newline at end of file
+diff --git a/firmware/target/hosted/backlight-unix.c b/firmware/target/hosted/backlight-unix.c
+index a1b4194e..fd1c5e48 100644
+--- a/firmware/target/hosted/backlight-unix.c
++++ b/firmware/target/hosted/backlight-unix.c
+@@ -96,6 +96,64 @@ void backlight_hw_off(void)
+     }
+ }
+ 
++#ifdef HAVE_ASYNC_BACKLIGHT_BRIGHTNESS
++#include <pthread.h>
++#ifdef HAVE_BLUETOOTH
++extern void bt_diag_log(const char *fmt, ...);
++#endif
++
++/* A sysfs write to the pwm-backlight takes 2-50 ms here. On Rockbox's
++ * cooperative scheduler that blocks every thread; the software fade does
++ * ~50 of them, stalling audio for seconds. Hand the write to an OS thread. */
++static pthread_t bl_writer;
++static pthread_mutex_t bl_writer_mtx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t bl_writer_cond = PTHREAD_COND_INITIALIZER;
++static int bl_pending = -1;
++static bool bl_writer_started;
++static bool bl_writer_ok;
++
++static void *bl_writer_main(void *arg)
++{
++    (void)arg;
++    for (;;) {
++        int value;
++        pthread_mutex_lock(&bl_writer_mtx);
++        while (bl_pending < 0)
++            pthread_cond_wait(&bl_writer_cond, &bl_writer_mtx);
++        value = bl_pending;
++        bl_pending = -1;
++        pthread_mutex_unlock(&bl_writer_mtx);
++        sysfs_set_int(sysfs_bl_brightness, value);
++    }
++    return NULL;
++}
++
++static void backlight_brightness_set(int value)
++{
++    if (!bl_writer_started) {
++        bl_writer_started = true;
++        int err = pthread_create(&bl_writer, NULL, bl_writer_main, NULL);
++        bl_writer_ok = (err == 0);
++        if (bl_writer_ok)
++            pthread_detach(bl_writer);
++#ifdef HAVE_BLUETOOTH
++        bt_diag_log("backlight: async writer pthread_create -> %d (%s)",
++                    err, err ? strerror(err) : "ok");
++#endif
++    }
++    if (!bl_writer_ok) {
++        sysfs_set_int(sysfs_bl_brightness, value);
++        return;
++    }
++    pthread_mutex_lock(&bl_writer_mtx);
++    bl_pending = value;
++    pthread_cond_signal(&bl_writer_cond);
++    pthread_mutex_unlock(&bl_writer_mtx);
++}
++#else
++#define backlight_brightness_set(value) sysfs_set_int(sysfs_bl_brightness, (value))
++#endif
++
+ void backlight_hw_brightness(int brightness)
+ {
+     /* cap range, just in case */
+@@ -104,7 +162,7 @@ void backlight_hw_brightness(int brightness)
+     if (brightness < MIN_BRIGHTNESS_SETTING)
+         brightness = MIN_BRIGHTNESS_SETTING;
+ 
+-    sysfs_set_int(sysfs_bl_brightness, brightness);
++    backlight_brightness_set(brightness);
+ }
+ 
+ #ifdef HAVE_LCD_SLEEP
+diff --git a/lib/zephyr-bt/glue/main.c b/lib/zephyr-bt/glue/main.c
+index f05bbab2..cdbf3e10 100644
+--- a/lib/zephyr-bt/glue/main.c
++++ b/lib/zephyr-bt/glue/main.c
+@@ -26,6 +26,8 @@
+ #include <host/conn_internal.h>
+ #include <host/classic/br.h>
+ 
++extern void bt_diag_log(const char *fmt, ...);
++
+ LOG_MODULE_REGISTER(glue_main);
+ 
+ /* Callbacks run here and read and write files and set up the encoders */
+@@ -98,12 +100,19 @@ void glue_post(glue_fn_t fn, const void *arg, size_t len)
+ 
+ void glue_call(glue_fn_t fn, void *arg)
+ {
++	bt_diag_log("glue_call: fn=%p begin", fn);
++#ifdef BT_WORKQUEUE_NO_THREADS
++	fn(arg);
++#else
+ 	struct k_sem done;
+ 	struct msg msg = { .fn = fn, .done = &done, .arg = arg };
+ 
+ 	k_sem_init(&done, 0, 1);
+ 	send(&msg);
++	bt_diag_log("glue_call: sent to queue, waiting done");
+ 	(void)k_sem_take(&done, K_FOREVER);
++	bt_diag_log("glue_call: done received");
++#endif
+ }
+ 
+ static void timer_run(struct k_work *work)
+@@ -164,7 +173,9 @@ static void do_start(void *arg)
+ 	int err;
+ 
+ 	args->ok = false;
++	bt_diag_log("do_start: calling bt_enable");
+ 	err = bt_enable(NULL);
++	bt_diag_log("do_start: bt_enable returned %d", err);
+ 	if (err != 0) {
+ 		LOG_ERR("bt_enable: %d", err);
+ 		(void)bt_disable();
+@@ -173,6 +184,7 @@ static void do_start(void *arg)
+ 
+ 	if (!initialized) {
+ 		initialized = true;
++		bt_diag_log("do_start: gap/a2dp/avrcp init");
+ 		gap_init();
+ 		a2dp_init();
+ 		avrcp_init();
+@@ -180,6 +192,7 @@ static void do_start(void *arg)
+ 	gap_load_bonds(args->bonds, args->num_bonds);
+ 	a2dp_enabled();
+ 	err = bt_br_write_local_name(args->name);
++	bt_diag_log("do_start: write local name -> %d", err);
+ 	if (err != 0) {
+ 		LOG_WRN("name: %d", err);
+ 	}
+@@ -187,6 +200,7 @@ static void do_start(void *arg)
+ 		addr_to_rb(local_addr, &oob.addr);
+ 	}
+ 	args->ok = true;
++	bt_diag_log("do_start: complete");
+ }
+ 
+ bool bt_hal_start(const struct bt_hal_callbacks *callbacks, const char *name,
+@@ -201,11 +215,16 @@ bool bt_hal_start(const struct bt_hal_callbacks *callbacks, const char *name,
+ 	}
+ 	cbs = callbacks;
+ 	bt_avrcp_reset(callbacks);
++	bt_diag_log("bt_hal_start: calling glue_start");
+ 	glue_start();
++	bt_diag_log("bt_hal_start: glue_start done; calling driver_open");
+ 	if (!driver_open(hci_received)) {
++		bt_diag_log("bt_hal_start: driver_open FAILED");
+ 		return false;
+ 	}
++	bt_diag_log("bt_hal_start: driver_open OK; calling glue_call(do_start)");
+ 	glue_call(do_start, &args);
++	bt_diag_log("bt_hal_start: glue_call returned ok=%d", args.ok);
+ 	if (!args.ok) {
+ 		driver_close();
+ 		return false;
+diff --git a/lib/zephyr-bt/port/include/zephyr/autoconf.h b/lib/zephyr-bt/port/include/zephyr/autoconf.h
+index bd3c94c5..8b5bde03 100644
+--- a/lib/zephyr-bt/port/include/zephyr/autoconf.h
++++ b/lib/zephyr-bt/port/include/zephyr/autoconf.h
+@@ -72,7 +72,7 @@
+ #define CONFIG_BT_DRIVER_RX_HIGH_PRIO 6
+ #define CONFIG_BT_TX_PROCESSOR_THREAD 1
+ #define CONFIG_BT_TX_PROCESSOR_THREAD_PRIO 7
+-#define CONFIG_BT_TX_PROCESSOR_STACK_SIZE 0x800
++#define CONFIG_BT_TX_PROCESSOR_STACK_SIZE 0x4000
+ #define CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE 0x1000
+ 
+ /* Buffers. The controller's ACL buffers are 1021 bytes (CSR8811), a 3-DH5
+diff --git a/lib/zephyr-bt/port/kernel.c b/lib/zephyr-bt/port/kernel.c
+index 19381150..199dcab0 100644
+--- a/lib/zephyr-bt/port/kernel.c
++++ b/lib/zephyr-bt/port/kernel.c
+@@ -36,6 +36,30 @@
+ 
+ BUILD_ASSERT(sizeof(struct k_sem) == sizeof(struct rb_sem), "k_sem differs");
+ 
++/* Diagnostic log (opens/appends/closes per line so nothing is lost on crash) */
++#include <stdio.h>
++#include <stdarg.h>
++#include <time.h>
++#include <unistd.h>
++
++void bt_diag_log(const char *fmt, ...)
++{
++	FILE *f = fopen("/mnt/sd_0/.rockbox/zephyr_debug.log", "a");
++	if (!f)
++		f = fopen("/tmp/zephyr_debug.log", "a");
++	if (f) {
++		struct timespec ts;
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		fprintf(f, "[%5ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
++		va_list ap;
++		va_start(ap, fmt);
++		vfprintf(f, fmt, ap);
++		va_end(ap);
++		fputc('\n', f);
++		fclose(f);
++	}
++}
++
+ static int to_ticks(k_timeout_t t)
+ {
+ 	if (K_TIMEOUT_EQ(t, K_FOREVER)) {
+@@ -130,6 +154,18 @@ int k_sem_init(struct k_sem *sem, unsigned int initial, unsigned int limit)
+ 
+ int k_sem_take(struct k_sem *sem, k_timeout_t timeout)
+ {
++	/* Diagnostic: on this hosted target, an infinite semaphore wait
++	 * (timeout = -1) appears never to wake even when the semaphore is
++	 * signaled. Use bounded slices and re-check the semaphore instead. */
++	if (K_TIMEOUT_EQ(timeout, K_FOREVER)) {
++		for (;;) {
++			if (rb_sem_wait(SEM(sem), 10)) {
++				return 0;
++			}
++			k_yield();
++		}
++	}
++
+ 	if (rb_sem_wait(SEM(sem), to_ticks(timeout))) {
+ 		return 0;
+ 	}
+@@ -330,7 +366,7 @@ static void work_thread(void)
+ 		struct k_work *work;
+ 
+ 		if (n == NULL) {
+-			(void)k_sem_take(&q->wake, next);
++			k_sem_take(&q->wake, next);
+ 			continue;
+ 		}
+ 
+@@ -339,8 +375,6 @@ static void work_thread(void)
+ 		work->flags |= K_WORK_RUNNING;
+ 		q->running = work;
+ 		work->handler(work);
+-		/* The handler may have ended the life of its work item, or
+-		 * started it over with k_work_init() */
+ 		if (q->running == work) {
+ 			work->flags &= ~K_WORK_RUNNING;
+ 			q->running = NULL;
+@@ -359,13 +393,27 @@ void k_work_queue_start(struct k_work_q *q, k_thread_stack_t *stack,
+ 			const struct k_work_queue_config *cfg)
+ {
+ 	ARG_UNUSED(prio);
++	ARG_UNUSED(stack);
++	ARG_UNUSED(stack_size);
+ 	sys_slist_init(&q->pending);
+ 	sys_slist_init(&q->delayed);
+ 	k_sem_init(&q->wake, 0, 1);
++
++#ifdef BT_WORKQUEUE_NO_THREADS
++	/* Diagnostic: skip thread creation (which deadlocks on sigaltstack
++	 * hosted targets). The queue is initialised but work items are not
++	 * processed asynchronously. Sufficient for HCI init / logging. */
++	(void)cfg;
++	starting = NULL;
++#else
+ 	starting = q;
++	bt_diag_log("k_work_queue_start: creating thread for q=%p stack_size=%u", q, (unsigned)stack_size);
+ 	rb_thread_create(work_thread, stack, stack_size,
+ 			 cfg != NULL && cfg->name != NULL ? cfg->name : "bt_work");
+-	(void)k_sem_take(&started, K_FOREVER);
++	bt_diag_log("k_work_queue_start: thread created, waiting started (500ms)");
++	(void)k_sem_take(&started, K_MSEC(500));
++	bt_diag_log("k_work_queue_start: wait done, proceeding");
++#endif
+ }
+ 
+ void k_work_init(struct k_work *work, k_work_handler_t handler)
+diff --git a/lib/zephyr-bt/port/rockbox_glue.c b/lib/zephyr-bt/port/rockbox_glue.c
+index 58d48e0a..38ca334f 100644
+--- a/lib/zephyr-bt/port/rockbox_glue.c
++++ b/lib/zephyr-bt/port/rockbox_glue.c
+@@ -81,8 +81,16 @@ unsigned rb_thread_self(void)
+ void rb_thread_create(void (*fn)(void), void *stack, size_t size,
+                       const char *name)
+ {
+-    create_thread(fn, stack, size, 0, name IF_PRIO(, PRIORITY_BLUETOOTH)
+-                  IF_COP(, CPU));
++    unsigned id = create_thread(fn, stack, size, 0, name IF_PRIO(, PRIORITY_SYSTEM)
++                                IF_COP(, CPU));
++
++    /* Diagnostic: log thread creation result and whether the thread runs */
++    FILE *f = fopen("/mnt/sd_0/.rockbox/zephyr_threads.log", "a");
++    if (f) {
++        fprintf(f, "rb_thread_create: name=%s fn=%p stack=%p size=%zu -> id=%u\n",
++                name ? name : "?", fn, stack, size, id);
++        fclose(f);
++    }
+ }
+ 
+ /* All threads of the stack have the same priority, so they don't switch on
