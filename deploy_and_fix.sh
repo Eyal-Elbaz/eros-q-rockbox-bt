@@ -88,10 +88,13 @@ fi
 echo "Step 5: Flushing write buffers to flash (sync)..."
 sync
 
+sync
+# Always unmount cleanly: a host-mounted vfat sets the FAT dirty bit, and a
+# device kernel mounts a dirty volume read-only (breaks .playlist_control etc.).
 if [ "$NEED_UMOUNT" -eq 1 ]; then
     sudo umount "$TARGET_DIR"
-    sync
-    echo "=== SUCCESS! Firmware updated and safely unmounted. ==="
 else
-    echo "=== SUCCESS! Firmware updated. Please safely eject / unmount in file manager. ==="
+    udisksctl unmount -b "$(findmnt -n -o SOURCE "$TARGET_DIR")" 2>/dev/null || sudo umount "$TARGET_DIR"
 fi
+sync
+echo "=== SUCCESS! Firmware updated and safely unmounted. ==="
