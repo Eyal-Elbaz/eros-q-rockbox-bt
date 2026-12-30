@@ -280,3 +280,10 @@ Commit `e380afd7` removes the perf instrumentation (`lcd-linuxfb.c` back to
 original, `backlight-unix.c` plain) and keeps only the async brightness
 write (`HAVE_ASYNC_BACKLIGHT_BRIGHTNESS` in aigoerosq.h). Binary MD5
 `429b337f55cc7537a7256e45e833daa0`.
+
+### Screen stall: verifying the async writer
+
+The fade is kept (disabling it is only a last resort, not the fix). Next
+build (`HEAD` after e380afd7) logs `pthread_create` result once at the first
+brightness write, so we can confirm the worker thread exists when screen
+toggles are tested. Binary MD5 `d1bf02fdf5849c521a57242c7f0caf4b`.
